@@ -6,7 +6,7 @@ require (
 	github.com/jwx-go/jwkfetch/v4 v4.0.4
 	github.com/labstack/echo/v5 v5.4.7
 	github.com/lestrrat-go/httprc/v3 v3.0.6
-	github.com/lestrrat-go/jwx/v4 v4.6.0
+	github.com/lestrrat-go/jwx/v4 v4.7.0
 	github.com/pressly/goose/v3 v3.30.1
 	github.com/tursodatabase/libsql-client-go v0.0.0-20260528064733-9d5d30a29a60
 	github.com/workos/workos-go/v6 v6.5.0
