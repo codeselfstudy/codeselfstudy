@@ -13,7 +13,7 @@ require (
 	golang.org/x/net v0.65.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/text v0.45.0
-	google.golang.org/genai v1.83.0
+	google.golang.org/genai v1.84.0
 	modernc.org/sqlite v1.64.0
 )
 
