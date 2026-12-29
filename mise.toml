@@ -8,7 +8,7 @@
 # shebang (vitest, eslint, stylelint, astro, tsc, wrangler) to whichever `node`
 # is on PATH. This pins that Node so local runs and CI match, and keeps it inside
 # the `engines` ranges of those tools. wrangler officially requires Node.
-node = "26.15.0"
+node = "26.15.1"
 
 # Bun: the lockfile layout and the `[install]` settings in bunfig.toml
 # (minimumReleaseAge, exact) depend on the Bun version.
@@ -19,4 +19,4 @@ bun = "1.5.0"
 # and `check-latest`, which does the same there. go.mod holds the minimum version.
 go = "1.27"
 
-just = "1.59.0"
+just = "1.60.0"
