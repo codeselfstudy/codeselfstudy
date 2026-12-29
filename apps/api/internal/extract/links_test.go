@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/codeselfstudy/codeselfstudy/apps/api/internal/htmltext"
 	"github.com/codeselfstudy/codeselfstudy/apps/api/internal/mailparse"
 )
 
@@ -59,6 +60,24 @@ func TestShortenLinks(t *testing.T) {
 			"Go (https://x.com/Go_(language))", "Go ([link 1: x.com/Go_(language)])",
 			[]string{"https://x.com/Go_(language)"},
 		},
+		{
+			"non-breaking spaces end a URL",
+			"https://x.com/a\u00a0Ends July 30, https://x.com/b\u202fnow",
+			"[link 1: x.com/a]\u00a0Ends July 30, [link 2: x.com/b]\u202fnow",
+			[]string{"https://x.com/a", "https://x.com/b"},
+		},
+		{
+			"punctuation inside the wrapping parentheses belongs to the URL",
+			"Buy (https://x.com/Go!), or (see (https://x.com/Why?)).",
+			"Buy ([link 1: x.com/Go!]), or (see ([link 2: x.com/Why])).",
+			[]string{"https://x.com/Go!", "https://x.com/Why?"},
+		},
+		{
+			"punctuation after a parenthesized aside stays outside",
+			"(see https://x.com/a.) (https://x.com/b).",
+			"(see [link 1: x.com/a].) ([link 2: x.com/b]).",
+			[]string{"https://x.com/a", "https://x.com/b"},
+		},
 		{"no links", "50% off everything", "50% off everything", nil},
 	}
 	for _, tt := range tests {
@@ -71,6 +90,20 @@ func TestShortenLinks(t *testing.T) {
 				t.Errorf("urls = %q, want %q", urls, tt.urls)
 			}
 		})
+	}
+}
+
+func TestShortenLinksKeepsAnchorAddress(t *testing.T) {
+	// Every anchor in an HTML email reaches shortenLinks as "text (href)", and
+	// the href must come out exactly as the vendor wrote it.
+	for _, href := range []string{"https://x.com/books/Go!", "https://x.com/Go_(language)", "https://x.com/a."} {
+		text, err := htmltext.Convert(`<p><a href="` + href + `">Buy</a>, today only.</p>`)
+		if err != nil {
+			t.Fatalf("Convert: %v", err)
+		}
+		if _, urls := shortenLinks(text); !reflect.DeepEqual(urls, []string{href}) {
+			t.Errorf("%q gave urls %q, want just the href", text, urls)
+		}
 	}
 }
 

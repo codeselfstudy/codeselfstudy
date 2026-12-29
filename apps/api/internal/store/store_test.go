@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -525,6 +526,33 @@ func TestUpsertDealForgetsPassedDeadline(t *testing.T) {
 	}
 }
 
+func TestUpsertDealRefreshTitle(t *testing.T) {
+	s := newStore(t)
+	e := mustInsertEmail(t, s, "<rt@x>")
+	for _, step := range []struct {
+		title   string
+		refresh bool
+		want    string
+	}{
+		{"First guess", false, "First guess"},
+		{"Another guess", false, "First guess"},
+		{"Title from the page", true, "Title from the page"},
+		{"A later guess", false, "Title from the page"},
+	} {
+		d := store.Deal{EmailID: e.ID, DedupeKey: "k", Source: "S", Title: step.title, RefreshTitle: step.refresh}
+		if err := s.UpsertDeal(ctx, d, time.Time{}); err != nil {
+			t.Fatalf("UpsertDeal: %v", err)
+		}
+		got, err := s.GetDealByDedupeKey(ctx, "k")
+		if err != nil {
+			t.Fatalf("GetDealByDedupeKey: %v", err)
+		}
+		if got.Title != step.want {
+			t.Errorf("after %q (refresh=%v): Title = %q, want %q", step.title, step.refresh, got.Title, step.want)
+		}
+	}
+}
+
 func TestDedupeKeyByURL(t *testing.T) {
 	s := newStore(t)
 	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
@@ -547,6 +575,20 @@ func TestDedupeKeyByURL(t *testing.T) {
 	}
 	if got, err := s.DedupeKeyByURL(ctx, from, url); err != nil || got != "humblebundle.com|pythonbooks" {
 		t.Errorf("DedupeKeyByURL = %q, %v; want the most recently seen key", got, err)
+	}
+	// Rows from before URLs were canonicalized still carry tracking parameters.
+	for i, legacy := range []string{"?hmb_source=email&hmb_medium=x", "/", "/?hmb_source=email"} {
+		page := fmt.Sprintf("https://www.humblebundle.com/books/legacy-%d", i)
+		key := fmt.Sprintf("humblebundle.com|legacy%d", i)
+		if err := s.UpsertDeal(ctx, store.Deal{EmailID: e.ID, DedupeKey: key, Source: "Humble", Title: key, URL: page + legacy}, time.Time{}); err != nil {
+			t.Fatalf("UpsertDeal: %v", err)
+		}
+		if got, err := s.DedupeKeyByURL(ctx, from, page); err != nil || got != key {
+			t.Errorf("stored %q: DedupeKeyByURL = %q, %v; want %q", page+legacy, got, err, key)
+		}
+	}
+	if got, err := s.DedupeKeyByURL(ctx, from, "https://www.humblebundle.com/books/legacy"); err != nil || got != "" {
+		t.Errorf("address prefix: DedupeKeyByURL = %q, %v; want no match", got, err)
 	}
 	// Another sender linking to the same page must not reach those rows.
 	for _, other := range []string{"x@evil.example", "x@humblebundle.com.evil.example", ""} {

@@ -18,7 +18,9 @@ const maxAddressHint = 160
 // base64 JSON object holding even a tiny URL is longer than this.
 const minEncodedDestination = 24
 
-var urlPattern = regexp.MustCompile(`(?i)https?://[^\s<>"]+`)
+// urlPattern ends a URL at any whitespace. \s covers only ASCII, and newsletters
+// often put a non-breaking space (one of \p{Z}) after a link.
+var urlPattern = regexp.MustCompile(`(?i)https?://[^\s\p{Z}<>"]+`)
 
 // shortenLinks replaces every http(s) URL in text with a numbered placeholder
 // and returns the URLs the numbers stand for (link N is urls[N-1]). A URL that
@@ -36,9 +38,14 @@ var urlPattern = regexp.MustCompile(`(?i)https?://[^\s<>"]+`)
 // the destination is what gets shown and returned.
 func shortenLinks(text string) (short string, urls []string) {
 	numbers := map[string]int{}
-	short = urlPattern.ReplaceAllStringFunc(text, func(match string) string {
-		raw := trimURLTail(match)
-		tail := match[len(raw):]
+	var b strings.Builder
+	end := 0
+	for _, span := range urlPattern.FindAllStringIndex(text, -1) {
+		b.WriteString(text[end:span[0]])
+		wrapped := span[0] > 0 && text[span[0]-1] == '('
+		raw := trimURLTail(text[span[0]:span[1]], wrapped)
+		// Whatever was trimmed off is copied through with the text that follows.
+		end = span[0] + len(raw)
 
 		target := raw
 		if dest := embeddedDestination(raw); dest != "" {
@@ -51,17 +58,24 @@ func shortenLinks(text string) (short string, urls []string) {
 			numbers[target] = n
 		}
 		if hint := addressHint(target); hint != "" {
-			return fmt.Sprintf("[link %d: %s]%s", n, hint, tail)
+			fmt.Fprintf(&b, "[link %d: %s]", n, hint)
+		} else {
+			fmt.Fprintf(&b, "[link %d]", n)
 		}
-		return fmt.Sprintf("[link %d]%s", n, tail)
-	})
-	return short, urls
+	}
+	b.WriteString(text[end:])
+	return b.String(), urls
 }
 
 // trimURLTail drops trailing punctuation that belongs to the sentence around a
 // URL rather than to the URL: a final period, or the closing parenthesis of
 // "text (url)". A parenthesis opened inside the URL is kept.
-func trimURLTail(u string) string {
+//
+// wrapped says the URL directly follows an opening parenthesis, the form
+// htmltext gives every link. Its closing parenthesis then marks exactly where
+// the URL ends, so punctuation before it, as in "(https://x.com/Go!)", is part
+// of the URL.
+func trimURLTail(u string, wrapped bool) string {
 	for u != "" {
 		last := u[len(u)-1]
 		switch {
@@ -72,6 +86,9 @@ func trimURLTail(u string) string {
 			return u
 		}
 		u = u[:len(u)-1]
+		if wrapped && last == ')' && strings.Count(u, ")") <= strings.Count(u, "(") {
+			return u
+		}
 	}
 	return u
 }

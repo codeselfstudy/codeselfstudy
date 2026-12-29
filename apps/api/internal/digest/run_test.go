@@ -448,6 +448,38 @@ func TestRunDropsExpiredDeals(t *testing.T) {
 	}
 }
 
+// slowCondenser moves the clock while it condenses, as a real model call does.
+type slowCondenser struct {
+	fakeCondenser
+	onCondense func()
+}
+
+func (c *slowCondenser) Condense(ctx context.Context, queued, recent []store.Deal) ([]CondensedGroup, error) {
+	c.onCondense()
+	return c.fakeCondenser.Condense(ctx, queued, recent)
+}
+
+func TestRunDeadlinePassingMidRunStillShown(t *testing.T) {
+	// The deal is open when the run starts and its last day ends while the
+	// condenser works. It goes out with its deadline, not without one.
+	s := newStore(t)
+	now := time.Date(2026, 12, 29, 7, 59, 59, 0, time.UTC) // a second before midnight on the Pacific coast
+	s.Now = func() time.Time { return now }
+	addDealEnding(t, s, seedEmail(t, s, "<mid@x>"), "Python", "2026-12-28")
+	queued, _ := s.UnpostedDeals(ctx, 0)
+	fc := &slowCondenser{
+		fakeCondenser: fakeCondenser{groups: []CondensedGroup{{Source: "Humble", Bullets: []Bullet{{DealID: queued[0].ID, Text: "Python books"}}}}},
+		onCondense:    func() { now = now.Add(5 * time.Second) },
+	}
+	fp := &fakePoster{}
+	if posted, err := Run(ctx, s, fp, interval, stale, false, fc); err != nil || !posted {
+		t.Fatalf("Run: posted=%v err=%v", posted, err)
+	}
+	if got := string(fp.payloads[0]); !strings.Contains(got, "ends 2026-12-28") {
+		t.Errorf("payload lost the deadline:\n%s", got)
+	}
+}
+
 func TestRunCondensedShowsDeadlines(t *testing.T) {
 	s := newStore(t)
 	s.Now = func() time.Time { return time.Date(2026, 12, 28, 18, 0, 0, 0, time.UTC) }

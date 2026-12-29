@@ -49,7 +49,11 @@ func Run(ctx context.Context, s *store.Store, poster WebhookPoster, interval, st
 		_ = s.DeleteDigest(ctx, digestID)
 		return false, fmt.Errorf("load unposted deals: %w", err)
 	}
-	deals = dropExpired(deals, s.Now())
+	// One clock reading decides both which deals are open and how their deadlines
+	// render. Condensing takes a while, and a deal must not expire in between and
+	// go out with its deadline missing.
+	now := s.Now()
+	deals = dropExpired(deals, now)
 	if len(deals) == 0 {
 		if err := s.DeleteDigest(ctx, digestID); err != nil {
 			return false, fmt.Errorf("release empty claim: %w", err)
@@ -73,13 +77,13 @@ func Run(ctx context.Context, s *store.Store, poster WebhookPoster, interval, st
 		case countBullets(groups) == 0:
 			allSuppressed = true
 		default:
-			if body, cerr = buildCondensedBlocks(groups, shown, len(deals)-len(shown), s.Now()); cerr != nil {
+			if body, cerr = buildCondensedBlocks(groups, shown, len(deals)-len(shown), now); cerr != nil {
 				body, condenseErr = nil, cerr
 			}
 		}
 	}
 	if body == nil && !allSuppressed {
-		body, err = BuildBlocks(deals, s.Now())
+		body, err = BuildBlocks(deals, now)
 		if err != nil {
 			_ = s.DeleteDigest(ctx, digestID)
 			return false, fmt.Errorf("build blocks: %w", err)

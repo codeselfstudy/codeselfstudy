@@ -121,6 +121,9 @@ func TestExpired(t *testing.T) {
 	// 05:00 UTC on the 29th is still the evening of the 28th for the vendors.
 	evening := time.Date(2026, 12, 29, 5, 0, 0, 0, time.UTC)
 	morning := time.Date(2026, 12, 29, 9, 0, 0, 0, time.UTC)
+	// In July the coast is an hour closer to UTC, so its day ends at 07:00.
+	summerNight := time.Date(2026, 7, 21, 6, 30, 0, 0, time.UTC)
+	summerMidnight := time.Date(2026, 7, 21, 7, 30, 0, 0, time.UTC)
 	cases := []struct {
 		name, in string
 		now      time.Time
@@ -128,6 +131,8 @@ func TestExpired(t *testing.T) {
 	}{
 		{"last day still running on the Pacific coast", "2026-12-28", evening, false},
 		{"over once that day ends there", "2026-12-28", morning, true},
+		{"last summer day still running", "2026-07-20", summerNight, false},
+		{"summer day ends on daylight saving time", "2026-07-20", summerMidnight, true},
 		{"future", "2027-01-18", morning, false},
 		{"empty never expires", "", morning, false},
 		{"unparseable never expires", "while supplies last", morning, false},

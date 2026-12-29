@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	_ "time/tzdata" // for the pacific zone
 
 	"golang.org/x/net/html"
 )
@@ -254,9 +255,17 @@ func parseDate(s string) (time.Time, bool) {
 
 // pacific is the zone deal deadlines are judged in once a digest goes out: the
 // vendors here run on US Pacific time, and "ends December 28" is still open at
-// 3 a.m. UTC on the 29th. A fixed offset avoids needing time-zone data on the
-// server; in summer it only errs an hour late, toward keeping a deal.
-var pacific = time.FixedZone("PST", -8*60*60)
+// 3 a.m. UTC on the 29th. The time/tzdata import embeds the zone's rules, so
+// loading it does not depend on the machine the server runs on.
+var pacific = mustLoadLocation("America/Los_Angeles")
+
+func mustLoadLocation(name string) *time.Location {
+	loc, err := time.LoadLocation(name)
+	if err != nil {
+		panic(err) // unreachable: the zone is embedded in the binary
+	}
+	return loc
+}
 
 // Today returns now's calendar day as "2006-01-02" in the zone Expired judges
 // deadlines in.

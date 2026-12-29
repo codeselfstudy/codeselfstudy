@@ -87,6 +87,11 @@ type Deal struct {
 	// implausible extracted deadline, so a previously stored copy of the same
 	// bad date cannot survive a re-sighting.
 	ClearEndsAt bool
+
+	// RefreshTitle is a write-only flag for UpsertDeal: when set, Title replaces
+	// the stored one. Ingest sets it when the title came from the offer's own
+	// page, so a title guessed from an email never replaces a better one.
+	RefreshTitle bool
 }
 
 // Store is a concrete persistence layer over a *sql.DB.
@@ -172,6 +177,7 @@ func (s *Store) SetEmailStatus(ctx context.Context, id int64, status, extractErr
 // So does a stored deadline that had already passed before this sighting: the
 // vendor extended the offer or is running it again, and keeping the old date
 // would hide it from every digest as expired.
+// The stored title is kept unless d.RefreshTitle is set.
 // If the existing deal was last seen before repostCutoff (i.e. unseen for longer
 // than the repost window), its posted_in_digest_id is reset to NULL so the deal
 // re-enters the next digest.
@@ -184,6 +190,10 @@ func (s *Store) UpsertDeal(ctx context.Context, d Deal, repostCutoff time.Time) 
 	if d.ClearEndsAt {
 		clearEndsAt = 1
 	}
+	refreshTitle := 0
+	if d.RefreshTitle {
+		refreshTitle = 1
+	}
 	_, err := s.db.ExecContext(ctx,
 		`INSERT INTO deals
 		   (email_id, dedupe_key, source, title, url, price, ends_at, description, first_seen_at, last_seen_at, seen_count)
@@ -191,6 +201,7 @@ func (s *Store) UpsertDeal(ctx context.Context, d Deal, repostCutoff time.Time) 
 		 ON CONFLICT(dedupe_key) DO UPDATE SET
 		   last_seen_at        = excluded.last_seen_at,
 		   seen_count          = deals.seen_count + 1,
+		   title               = CASE WHEN ? THEN excluded.title ELSE deals.title END,
 		   url                 = COALESCE(excluded.url, deals.url),
 		   price               = COALESCE(excluded.price, deals.price),
 		   ends_at             = CASE WHEN ? THEN NULL
@@ -201,7 +212,7 @@ func (s *Store) UpsertDeal(ctx context.Context, d Deal, repostCutoff time.Time) 
 		                              THEN NULL ELSE deals.posted_in_digest_id END`,
 		d.EmailID, d.DedupeKey, d.Source, d.Title,
 		nullString(d.URL), nullString(d.Price), nullString(d.EndsAt), nullString(d.Description),
-		now, now, clearEndsAt, today, formatTime(repostCutoff.UTC()),
+		now, now, refreshTitle, clearEndsAt, today, formatTime(repostCutoff.UTC()),
 	)
 	if err != nil {
 		return fmt.Errorf("upsert deal: %w", err)
@@ -334,7 +345,9 @@ func (s *Store) GetDealByDedupeKey(ctx context.Context, key string) (Deal, error
 }
 
 // DedupeKeyByURL returns the dedupe_key of the most recently seen deal that
-// fromAddr's domain sent with this url, or "" when there is none. Like
+// fromAddr's domain sent with this url, or "" when there is none. url must have
+// no query or trailing slash; both are ignored on the stored side, where older
+// rows still carry the vendor's tracking parameters. Like
 // DedupeKey it keeps senders apart, so mail from one cannot rewrite a deal
 // stored for another. It is only meaningful for URLs that identify a single
 // offer; many vendors send every offer to one landing page.
@@ -342,7 +355,8 @@ func (s *Store) DedupeKeyByURL(ctx context.Context, fromAddr, url string) (strin
 	prefix := DedupeKey(fromAddr, "")
 	var key string
 	err := s.db.QueryRowContext(ctx,
-		`SELECT dedupe_key FROM deals WHERE url = ? AND substr(dedupe_key, 1, length(?)) = ?
+		`SELECT dedupe_key FROM deals
+		 WHERE rtrim(substr(url, 1, instr(url || '?', '?') - 1), '/') = ? AND substr(dedupe_key, 1, length(?)) = ?
 		 ORDER BY last_seen_at DESC, id DESC LIMIT 1`, url, prefix, prefix).Scan(&key)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
