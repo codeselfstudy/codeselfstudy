@@ -3,7 +3,9 @@
 // carries one as structured data — schema.org offers embed it as
 // priceValidUntil (or availabilityEnds) in JSON-LD, and some pages use
 // itemprop microdata instead; the same offer blocks carry price and
-// priceCurrency. Extraction is best-effort and purely local: malformed HTML,
+// priceCurrency. Humble Bundle's pages have neither, but embed the bundle's own
+// record in their page data (see mineHumble).
+// Extraction is best-effort and purely local: malformed HTML,
 // broken JSON, or an unparseable value all yield "", never an error. The
 // package also owns the deadline plausibility check (OnOrAfter) that ingest
 // and the digest use to catch confidently-wrong extracted dates.
@@ -33,6 +35,11 @@ var priceKeys = []string{"price", "lowPrice"}
 type Result struct {
 	EndsAt string // "2006-01-02", ready for deals.ends_at
 	Price  string // display-ready, e.g. "$25" or "from €9.99"
+
+	// Title is the vendor's own name for the offer. It is set only when the
+	// page held the offer's full record (a Humble bundle page), in which case
+	// all three fields come from that record.
+	Title string
 }
 
 // FromHTML returns the page's offer expiration as a "2006-01-02" date string,
@@ -40,8 +47,8 @@ type Result struct {
 func FromHTML(page []byte) string { return Mine(page).EndsAt }
 
 // Mine extracts the offer expiration and price from one parse of the page.
-// For each field JSON-LD wins over itemprop microdata; within each, the first
-// parseable value wins.
+// A Humble bundle record wins outright. Otherwise, for each field JSON-LD wins
+// over itemprop microdata; within each, the first parseable value wins.
 func Mine(page []byte) Result {
 	doc, err := html.Parse(bytes.NewReader(page))
 	if err != nil {
@@ -49,6 +56,7 @@ func Mine(page []byte) Result {
 	}
 
 	var jsonLD []string // raw <script type="application/ld+json"> payloads
+	var flight strings.Builder
 	var metaDates []string
 	var metaPrice, metaCurrency string
 	var walk func(*html.Node)
@@ -58,6 +66,8 @@ func Mine(page []byte) Result {
 			case "script":
 				if strings.EqualFold(attr(n, "type"), "application/ld+json") && n.FirstChild != nil {
 					jsonLD = append(jsonLD, n.FirstChild.Data)
+				} else if n.FirstChild != nil {
+					flight.WriteString(flightText(n.FirstChild.Data))
 				}
 			case "meta":
 				if prop := attr(n, "itemprop"); prop != "" {
@@ -80,6 +90,10 @@ func Mine(page []byte) Result {
 		}
 	}
 	walk(doc)
+
+	if bundle := mineHumble(flight.String()); bundle.Title != "" {
+		return bundle
+	}
 
 	var res Result
 	for _, raw := range jsonLD {
@@ -245,6 +259,20 @@ func parseDate(s string) (time.Time, bool) {
 	}
 	return time.Time{}, false
 }
+
+// pacific is the zone deal deadlines are judged in once a digest goes out: the
+// vendors here run on US Pacific time, and "ends December 28" is still open at
+// 3 a.m. UTC on the 29th. A fixed offset avoids needing time-zone data on the
+// server; in summer it only errs an hour late, toward keeping a deal.
+var pacific = time.FixedZone("PST", -8*60*60)
+
+// Today returns now's calendar day as "2006-01-02" in the zone Expired judges
+// deadlines in.
+func Today(now time.Time) string { return now.In(pacific).Format("2006-01-02") }
+
+// Expired reports whether deadline s has passed at now. The last day itself
+// still counts as open, and an empty or unparseable deadline never expires.
+func Expired(s string, now time.Time) bool { return !OnOrAfter(s, now.In(pacific)) }
 
 // Normalize renders any accepted date shape as a "2006-01-02" date string, or
 // "" when s does not parse. Callers storing a model-supplied date use it to

@@ -52,9 +52,10 @@ const (
 	userAgent = "codeselfstudy-deals/1.0 (+https://codeselfstudy.com)"
 
 	// maxBodyBytes caps how much of a deal page ResolvePage reads. Structured
-	// data (JSON-LD) sits in the <head> or early <body>, so half a megabyte is
-	// plenty and bounds memory per fetch.
-	maxBodyBytes = 512 << 10
+	// data (JSON-LD) sits in the <head> or early <body>, but Humble's bundle
+	// record comes near the end of pages that already reach 460 KB, so the cap
+	// leaves room for larger bundles while still bounding memory per fetch.
+	maxBodyBytes = 2 << 20
 
 	// maxBodyHops bounds how many body-level redirects (meta refresh, script
 	// location assignment) one resolution follows after the initial fetch. Real

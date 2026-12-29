@@ -26,7 +26,7 @@ var sampleEmail = mailparse.Email{
 	MessageID: "<x@humblebundle.com>",
 	From:      "Humble Bundle <deals@humblebundle.com>",
 	Subject:   "This week's deals",
-	Text:      "Humble Programming Bundle — pay what you want.",
+	Text:      "Humble Programming Bundle — pay what you want. https://humblebundle.com/books/prog",
 }
 
 // geminiEnvelope wraps model output text in the API's response shape.
@@ -251,13 +251,13 @@ func TestDisabledExtractor(t *testing.T) {
 }
 
 func TestParseDeals(t *testing.T) {
-	if d, err := parseDeals("  "); err != nil || len(d) != 0 {
+	if d, err := parseDeals("  ", nil); err != nil || len(d) != 0 {
 		t.Errorf("blank: deals=%v err=%v", d, err)
 	}
-	if d, err := parseDeals("[]"); err != nil || len(d) != 0 {
+	if d, err := parseDeals("[]", nil); err != nil || len(d) != 0 {
 		t.Errorf("empty array: deals=%v err=%v", d, err)
 	}
-	if _, err := parseDeals("{bad"); err == nil {
+	if _, err := parseDeals("{bad", nil); err == nil {
 		t.Error("expected error for malformed json")
 	}
 }
@@ -265,7 +265,7 @@ func TestParseDeals(t *testing.T) {
 func TestBuildUserPromptDateLine(t *testing.T) {
 	sent := time.Date(2026, 7, 26, 15, 29, 0, 0, time.UTC)
 	e := mailparse.Email{From: "a@b.com", Subject: "S", Text: "body", SentAt: &sent}
-	got := buildUserPrompt(e)
+	got, _ := buildUserPrompt(e)
 	if !strings.HasPrefix(got, "Date: 2026-07-26\n") {
 		t.Errorf("prompt missing Date line:\n%s", got)
 	}
@@ -273,7 +273,7 @@ func TestBuildUserPromptDateLine(t *testing.T) {
 	// Without a parseable Date header there is no line to anchor on — the
 	// prompt must simply omit it rather than invent one.
 	e.SentAt = nil
-	if got := buildUserPrompt(e); strings.Contains(got, "Date:") {
+	if got, _ := buildUserPrompt(e); strings.Contains(got, "Date:") {
 		t.Errorf("prompt has a Date line without SentAt:\n%s", got)
 	}
 }
@@ -284,7 +284,7 @@ func TestBuildUserPromptTruncates(t *testing.T) {
 		long[i] = 'a'
 	}
 	e := mailparse.Email{From: "a@b.com", Subject: "S", Text: string(long)}
-	got := buildUserPrompt(e)
+	got, _ := buildUserPrompt(e)
 	// Header lines + at most maxPromptChars of body.
 	if len([]rune(got)) > maxPromptChars+100 {
 		t.Errorf("prompt not truncated: %d runes", len([]rune(got)))
@@ -326,6 +326,24 @@ func TestExtractLive(t *testing.T) {
 			},
 			wantDeal: false,
 		},
+		{
+			name: "game development bundle kept",
+			email: mailparse.Email{
+				From:    "Humble Bundle <deals@humblebundle.com>",
+				Subject: "New bundle",
+				Text:    "https://www.humblebundle.com/software/horror-and-survival-game-dev-bundle-for-unity-and-unreal-software",
+			},
+			wantDeal: true,
+		},
+		{
+			name: "3D-printing bundle dropped",
+			email: mailparse.Email{
+				From:    "Humble Bundle <deals@humblebundle.com>",
+				Subject: "New bundle",
+				Text:    "https://www.humblebundle.com/software/fantasy-miniatures-stl-bundle",
+			},
+			wantDeal: false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -354,6 +372,17 @@ func TestSystemInstructionScopesToSoftware(t *testing.T) {
 		if !strings.Contains(lower, want) {
 			t.Errorf("systemInstruction missing %q", want)
 		}
+	}
+	// Game development is in scope; playing games, and the art, audio and
+	// 3D-printing packs sold beside software, are not.
+	for _, want := range []string{"making games is software development", "unity, unreal or godot", "games to play are not", "3d-printing", "sample libraries"} {
+		if !strings.Contains(lower, want) {
+			t.Errorf("systemInstruction missing %q", want)
+		}
+	}
+	// The condenser re-applies the same rules once real titles are known.
+	if !strings.Contains(condenseSystemInstruction, scopeRules) {
+		t.Error("condenseSystemInstruction does not share scopeRules")
 	}
 }
 

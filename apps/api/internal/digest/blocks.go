@@ -52,7 +52,8 @@ type contextBlock struct {
 // No timestamp is rendered — Slack already stamps every message. now is the
 // posting time: a stored deadline already before it is suppressed from the
 // meta line (the deal itself still posts — a past date is more often a wrong
-// date than a dead deal).
+// date than a dead deal). Run filters ended deals out before they get here
+// (see dropExpired), so this only matters to a caller that does not.
 func BuildBlocks(deals []store.Deal, now time.Time) ([]byte, error) {
 	shown := deals
 	overflow := 0
@@ -90,12 +91,13 @@ func headerText(n int) string {
 // buildCondensedBlocks renders condensed groups: one section per source with a
 // bold source name and minimal linked bullets. Each bullet's link comes from
 // the stored deal its DealID cites (see Condenser); the header counts bullets,
-// not consumed deals. overflow notes deals beyond MaxDealsPerDigest that stay
-// queued, same as BuildBlocks.
-func buildCondensedBlocks(groups []CondensedGroup, queued []store.Deal, overflow int) ([]byte, error) {
-	urlByID := make(map[int64]string, len(queued))
+// not consumed deals. The cited deal's deadline follows its link, taken from
+// the stored deal rather than from the model's wording. overflow notes deals
+// beyond MaxDealsPerDigest that stay queued, same as BuildBlocks.
+func buildCondensedBlocks(groups []CondensedGroup, queued []store.Deal, overflow int, now time.Time) ([]byte, error) {
+	dealByID := make(map[int64]store.Deal, len(queued))
 	for _, d := range queued {
-		urlByID[d.ID] = d.URL
+		dealByID[d.ID] = d
 	}
 
 	blocks := []any{
@@ -107,12 +109,15 @@ func buildCondensedBlocks(groups []CondensedGroup, queued []store.Deal, overflow
 			lines = append(lines, "*"+escapeMrkdwn(g.Source)+"*")
 		}
 		for _, b := range g.Bullets {
-			text := escapeMrkdwn(b.Text)
-			if u := urlByID[b.DealID]; u != "" {
-				lines = append(lines, fmt.Sprintf("• <%s|%s>", escapeLinkURL(stripQueryParams(u)), text))
-			} else {
-				lines = append(lines, "• "+text)
+			d := dealByID[b.DealID]
+			line := "• " + escapeMrkdwn(b.Text)
+			if d.URL != "" {
+				line = fmt.Sprintf("• <%s|%s>", escapeLinkURL(stripQueryParams(d.URL)), escapeMrkdwn(b.Text))
 			}
+			if ends := endsText(d, now); ends != "" {
+				line += " · " + ends
+			}
+			lines = append(lines, line)
 		}
 		blocks = append(blocks,
 			sectionBlock{Type: "section", Text: textObject{Type: "mrkdwn", Text: strings.Join(lines, "\n")}},
@@ -145,8 +150,8 @@ func dealText(d store.Deal, now time.Time) string {
 	if d.Price != "" {
 		meta = append(meta, escapeMrkdwn(d.Price))
 	}
-	if d.EndsAt != "" && expiry.OnOrAfter(d.EndsAt, now) {
-		meta = append(meta, "ends "+escapeMrkdwn(d.EndsAt))
+	if ends := endsText(d, now); ends != "" {
+		meta = append(meta, ends)
 	}
 	if d.Source != "" {
 		meta = append(meta, escapeMrkdwn(d.Source))
@@ -159,6 +164,15 @@ func dealText(d store.Deal, now time.Time) string {
 		lines = append(lines, "_"+escapeMrkdwn(d.Description)+"_")
 	}
 	return strings.Join(lines, "\n")
+}
+
+// endsText renders a deal's deadline as "ends 2026-08-01", or "" when it has
+// none or the deadline has passed.
+func endsText(d store.Deal, now time.Time) string {
+	if d.EndsAt == "" || expiry.Expired(d.EndsAt, now) {
+		return ""
+	}
+	return "ends " + escapeMrkdwn(d.EndsAt)
 }
 
 // escapeMrkdwn escapes the three characters Slack treats specially in mrkdwn text.

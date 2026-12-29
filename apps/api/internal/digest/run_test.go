@@ -2,6 +2,7 @@ package digest
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -388,5 +389,98 @@ func TestRunConcurrentSingleWinner(t *testing.T) {
 	}
 	if fp.count() != 1 {
 		t.Fatalf("poster called %d times, want 1", fp.count())
+	}
+}
+
+// addDealEnding queues a deal with a deadline.
+func addDealEnding(t *testing.T, s *store.Store, emailID int64, title, endsAt string) {
+	t.Helper()
+	d := store.Deal{
+		EmailID: emailID, DedupeKey: store.DedupeKey("deals@humblebundle.com", title),
+		Source: "Humble", Title: title, URL: "https://h/" + title, EndsAt: endsAt,
+	}
+	if err := s.UpsertDeal(ctx, d, time.Time{}); err != nil {
+		t.Fatalf("UpsertDeal: %v", err)
+	}
+}
+
+func TestRunDropsExpiredDeals(t *testing.T) {
+	s := newStore(t)
+	now := time.Date(2026, 12, 26, 18, 0, 0, 0, time.UTC)
+	s.Now = func() time.Time { return now }
+	id := seedEmail(t, s, "<ex@x>")
+	addDealEnding(t, s, id, "Over", "2026-12-27")
+	addDealEnding(t, s, id, "Running", "2027-01-18")
+	addDealEnding(t, s, id, "Undated", "")
+	now = time.Date(2026, 12, 28, 18, 0, 0, 0, time.UTC)
+
+	fp := &fakePoster{}
+	fc := &fakeCondenser{err: errors.New("model down")} // fall back to the plain format
+	if posted, _ := Run(ctx, s, fp, interval, stale, false, fc); !posted {
+		t.Fatal("expected posted=true")
+	}
+	if len(fc.queued) != 2 {
+		t.Errorf("condenser saw %d deals, want 2 without the expired one", len(fc.queued))
+	}
+	got := string(fp.payloads[0])
+	if strings.Contains(got, "Over") || !strings.Contains(got, "Running") || !strings.Contains(got, "Undated") {
+		t.Errorf("want only the open deals posted:\n%s", got)
+	}
+	// Never announced, so never marked posted: marking it would make the
+	// condenser suppress a later announcement of the same offer.
+	left, _ := s.UnpostedDeals(ctx, 0)
+	if len(left) != 1 || left[0].Title != "Over" {
+		t.Errorf("unposted = %+v, want just the expired deal", left)
+	}
+
+	// Only the expired deal is left: nothing posts, and the claim is released.
+	if posted, err := Run(ctx, s, fp, interval, stale, true, nil); err != nil || posted {
+		t.Fatalf("expired-only run: posted=%v err=%v, want no post", posted, err)
+	}
+	if fp.count() != 1 {
+		t.Errorf("poster called %d times, want 1", fp.count())
+	}
+
+	// The vendor extends it, and it is announced after all.
+	addDealEnding(t, s, id, "Over", "2027-01-02")
+	if posted, err := Run(ctx, s, fp, interval, stale, true, nil); err != nil || !posted {
+		t.Fatalf("extended run: posted=%v err=%v, want a post", posted, err)
+	}
+}
+
+func TestRunCondensedShowsDeadlines(t *testing.T) {
+	s := newStore(t)
+	s.Now = func() time.Time { return time.Date(2026, 12, 28, 18, 0, 0, 0, time.UTC) }
+	id := seedEmail(t, s, "<cd2@x>")
+	addDealEnding(t, s, id, "Python", "2027-01-18")
+	addDealEnding(t, s, id, "Undated", "")
+	queued, _ := s.UnpostedDeals(ctx, 0)
+	byTitle := map[string]int64{}
+	for _, d := range queued {
+		byTitle[d.Title] = d.ID
+	}
+	fp := &fakePoster{}
+	fc := &fakeCondenser{groups: []CondensedGroup{{Source: "Humble", Bullets: []Bullet{
+		{DealID: byTitle["Python"], Text: "Python books, $5–$25"},
+		{DealID: byTitle["Undated"], Text: "Free webinar"},
+	}}}}
+
+	if posted, err := Run(ctx, s, fp, interval, stale, false, fc); err != nil || !posted {
+		t.Fatalf("Run: posted=%v err=%v", posted, err)
+	}
+	var msg struct {
+		Blocks []struct {
+			Type string `json:"type"`
+			Text struct {
+				Text string `json:"text"`
+			} `json:"text"`
+		} `json:"blocks"`
+	}
+	if err := json.Unmarshal(fp.payloads[0], &msg); err != nil {
+		t.Fatalf("decode payload: %v", err)
+	}
+	want := "*Humble*\n• <https://h/Python|Python books, $5–$25> · ends 2027-01-18\n• <https://h/Undated|Free webinar>"
+	if got := msg.Blocks[1].Text.Text; got != want {
+		t.Errorf("section = %q, want %q", got, want)
 	}
 }

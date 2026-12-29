@@ -232,7 +232,8 @@ func (h *Handlers) Ingest(c *echo.Context) error {
 				defer wg.Done()
 				defer func() { <-sem }()
 				d := &deals[i]
-				if d.EndsAt != "" && d.Price != "" {
+				_, isBundle := expiry.HumbleBundleURL(d.URL)
+				if d.EndsAt != "" && d.Price != "" && !isBundle {
 					// Nothing left to mine; only the clean URL is wanted.
 					d.URL, errs[i] = h.Resolver.Resolve(rctx, d.URL)
 					return
@@ -256,6 +257,19 @@ func (h *Handlers) Ingest(c *echo.Context) error {
 				continue
 			}
 			mined := expiry.Mine(page)
+			if mined.Title != "" {
+				// The page is the vendor's full record of this offer. The
+				// email's version is weaker here, not stronger: Humble's
+				// emails are images, so extraction had little but the link
+				// address to go on.
+				d.Title = mined.Title
+				if mined.Price != "" {
+					d.Price = mined.Price
+				}
+				if mined.EndsAt != "" {
+					d.EndsAt = ""
+				}
+			}
 			if d.EndsAt == "" {
 				// The page's structured data gets the same skepticism as
 				// the extractor: shop pages routinely carry a stale
@@ -287,9 +301,23 @@ func (h *Handlers) Ingest(c *echo.Context) error {
 
 	repostCutoff := h.store.Now().Add(-h.cfg.RepostAfter)
 	for i, d := range deals {
+		key := store.DedupeKey(email.From, d.Title)
+		// A Humble bundle is identified by its page, not its title: earlier
+		// emails may have stored it under another wording, and that row must be
+		// refreshed rather than announced a second time.
+		if canonical, ok := expiry.HumbleBundleURL(d.URL); ok {
+			d.URL = canonical
+			existing, err := h.store.DedupeKeyByURL(ctx, canonical)
+			if err != nil {
+				return err
+			}
+			if existing != "" {
+				key = existing
+			}
+		}
 		if err := h.store.UpsertDeal(ctx, store.Deal{
 			EmailID:     stored.ID,
-			DedupeKey:   store.DedupeKey(email.From, d.Title),
+			DedupeKey:   key,
 			Source:      d.Source,
 			Title:       d.Title,
 			URL:         d.URL,

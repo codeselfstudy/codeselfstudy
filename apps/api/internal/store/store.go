@@ -15,6 +15,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/mail"
 	"strings"
@@ -22,6 +23,8 @@ import (
 	"unicode"
 
 	"golang.org/x/net/publicsuffix"
+
+	"github.com/codeselfstudy/codeselfstudy/apps/api/internal/expiry"
 )
 
 // Email status values.
@@ -164,13 +167,18 @@ func (s *Store) SetEmailStatus(ctx context.Context, id int64, status, extractErr
 // UpsertDeal inserts a deal or, when its dedupe_key already exists, bumps
 // last_seen_at and seen_count and refreshes each optional field from the new
 // sighting when it supplies a value (the stored value is kept only when the
-// new one is empty). d.ClearEndsAt is the exception: it makes an empty EndsAt
-// overwrite the stored deadline with NULL rather than preserve it.
+// new one is empty). The deadline has two exceptions. d.ClearEndsAt makes an
+// empty EndsAt overwrite the stored deadline with NULL rather than preserve it.
+// So does a stored deadline that had already passed before this sighting: the
+// vendor extended the offer or is running it again, and keeping the old date
+// would hide it from every digest as expired.
 // If the existing deal was last seen before repostCutoff (i.e. unseen for longer
 // than the repost window), its posted_in_digest_id is reset to NULL so the deal
 // re-enters the next digest.
 func (s *Store) UpsertDeal(ctx context.Context, d Deal, repostCutoff time.Time) error {
 	now := formatTime(s.Now().UTC())
+	// Deadlines are stored date-first ("2006-01-02…"), so they compare as text.
+	today := expiry.Today(s.Now())
 	// The driver may not convert Go bools; bind the flag as 0/1 explicitly.
 	clearEndsAt := 0
 	if d.ClearEndsAt {
@@ -186,13 +194,14 @@ func (s *Store) UpsertDeal(ctx context.Context, d Deal, repostCutoff time.Time) 
 		   url                 = COALESCE(excluded.url, deals.url),
 		   price               = COALESCE(excluded.price, deals.price),
 		   ends_at             = CASE WHEN ? THEN NULL
+		                              WHEN excluded.ends_at IS NULL AND deals.ends_at < ? THEN NULL
 		                              ELSE COALESCE(excluded.ends_at, deals.ends_at) END,
 		   description         = COALESCE(excluded.description, deals.description),
 		   posted_in_digest_id = CASE WHEN deals.last_seen_at < ?
 		                              THEN NULL ELSE deals.posted_in_digest_id END`,
 		d.EmailID, d.DedupeKey, d.Source, d.Title,
 		nullString(d.URL), nullString(d.Price), nullString(d.EndsAt), nullString(d.Description),
-		now, now, clearEndsAt, formatTime(repostCutoff.UTC()),
+		now, now, clearEndsAt, today, formatTime(repostCutoff.UTC()),
 	)
 	if err != nil {
 		return fmt.Errorf("upsert deal: %w", err)
@@ -324,6 +333,22 @@ func (s *Store) GetDealByDedupeKey(ctx context.Context, key string) (Deal, error
 	return scanDeal(row)
 }
 
+// DedupeKeyByURL returns the dedupe_key of the most recently seen deal stored
+// under url, or "" when there is none. It is only meaningful for URLs that
+// identify a single offer; many vendors send every offer to one landing page.
+func (s *Store) DedupeKeyByURL(ctx context.Context, url string) (string, error) {
+	var key string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT dedupe_key FROM deals WHERE url = ? ORDER BY last_seen_at DESC, id DESC LIMIT 1`, url).Scan(&key)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("dedupe key by url: %w", err)
+	}
+	return key, nil
+}
+
 // DeleteDigest removes a digest row. Used to release a claim that produced no
 // deals, so an empty run does not suppress the next interval.
 func (s *Store) DeleteDigest(ctx context.Context, id int64) error {
@@ -334,8 +359,10 @@ func (s *Store) DeleteDigest(ctx context.Context, id int64) error {
 }
 
 // MarkDigestPosted marks a digest posted and stamps the given deals as included
-// in it, in a single transaction.
-func (s *Store) MarkDigestPosted(ctx context.Context, digestID int64, dealIDs []int64) error {
+// in it, in a single transaction. payload is the exact Slack message sent, kept
+// so digest quality can be reviewed later; pass nil for a cycle that consumed
+// its deals without sending anything.
+func (s *Store) MarkDigestPosted(ctx context.Context, digestID int64, dealIDs []int64, payload []byte) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin: %w", err)
@@ -343,8 +370,8 @@ func (s *Store) MarkDigestPosted(ctx context.Context, digestID int64, dealIDs []
 	defer tx.Rollback()
 
 	if _, err := tx.ExecContext(ctx,
-		`UPDATE digests SET status = 'posted', posted_at = ?, deal_count = ? WHERE id = ?`,
-		formatTime(s.Now().UTC()), len(dealIDs), digestID); err != nil {
+		`UPDATE digests SET status = 'posted', posted_at = ?, deal_count = ?, payload = ? WHERE id = ?`,
+		formatTime(s.Now().UTC()), len(dealIDs), nullString(string(payload)), digestID); err != nil {
 		return fmt.Errorf("mark digest posted: %w", err)
 	}
 	if len(dealIDs) > 0 {
