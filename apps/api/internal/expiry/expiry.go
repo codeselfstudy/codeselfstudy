@@ -4,7 +4,7 @@
 // priceValidUntil (or availabilityEnds) in JSON-LD, and some pages use
 // itemprop microdata instead; the same offer blocks carry price and
 // priceCurrency. Humble Bundle's pages have neither, but embed the bundle's own
-// record in their page data (see mineHumble).
+// record in their page data (see MineHumbleBundle).
 // Extraction is best-effort and purely local: malformed HTML,
 // broken JSON, or an unparseable value all yield "", never an error. The
 // package also owns the deadline plausibility check (OnOrAfter) that ingest
@@ -36,9 +36,8 @@ type Result struct {
 	EndsAt string // "2006-01-02", ready for deals.ends_at
 	Price  string // display-ready, e.g. "$25" or "from €9.99"
 
-	// Title is the vendor's own name for the offer. It is set only when the
-	// page held the offer's full record (a Humble bundle page), in which case
-	// all three fields come from that record.
+	// Title is the vendor's own name for the offer. Only MineHumbleBundle sets
+	// it.
 	Title string
 }
 
@@ -47,8 +46,8 @@ type Result struct {
 func FromHTML(page []byte) string { return Mine(page).EndsAt }
 
 // Mine extracts the offer expiration and price from one parse of the page.
-// A Humble bundle record wins outright. Otherwise, for each field JSON-LD wins
-// over itemprop microdata; within each, the first parseable value wins.
+// For each field JSON-LD wins over itemprop microdata; within each, the first
+// parseable value wins.
 func Mine(page []byte) Result {
 	doc, err := html.Parse(bytes.NewReader(page))
 	if err != nil {
@@ -56,7 +55,6 @@ func Mine(page []byte) Result {
 	}
 
 	var jsonLD []string // raw <script type="application/ld+json"> payloads
-	var flight strings.Builder
 	var metaDates []string
 	var metaPrice, metaCurrency string
 	var walk func(*html.Node)
@@ -66,8 +64,6 @@ func Mine(page []byte) Result {
 			case "script":
 				if strings.EqualFold(attr(n, "type"), "application/ld+json") && n.FirstChild != nil {
 					jsonLD = append(jsonLD, n.FirstChild.Data)
-				} else if n.FirstChild != nil {
-					flight.WriteString(flightText(n.FirstChild.Data))
 				}
 			case "meta":
 				if prop := attr(n, "itemprop"); prop != "" {
@@ -90,10 +86,6 @@ func Mine(page []byte) Result {
 		}
 	}
 	walk(doc)
-
-	if bundle := mineHumble(flight.String()); bundle.Title != "" {
-		return bundle
-	}
 
 	var res Result
 	for _, raw := range jsonLD {

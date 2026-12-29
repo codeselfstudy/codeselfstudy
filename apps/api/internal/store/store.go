@@ -333,13 +333,17 @@ func (s *Store) GetDealByDedupeKey(ctx context.Context, key string) (Deal, error
 	return scanDeal(row)
 }
 
-// DedupeKeyByURL returns the dedupe_key of the most recently seen deal stored
-// under url, or "" when there is none. It is only meaningful for URLs that
-// identify a single offer; many vendors send every offer to one landing page.
-func (s *Store) DedupeKeyByURL(ctx context.Context, url string) (string, error) {
+// DedupeKeyByURL returns the dedupe_key of the most recently seen deal that
+// fromAddr's domain sent with this url, or "" when there is none. Like
+// DedupeKey it keeps senders apart, so mail from one cannot rewrite a deal
+// stored for another. It is only meaningful for URLs that identify a single
+// offer; many vendors send every offer to one landing page.
+func (s *Store) DedupeKeyByURL(ctx context.Context, fromAddr, url string) (string, error) {
+	prefix := DedupeKey(fromAddr, "")
 	var key string
 	err := s.db.QueryRowContext(ctx,
-		`SELECT dedupe_key FROM deals WHERE url = ? ORDER BY last_seen_at DESC, id DESC LIMIT 1`, url).Scan(&key)
+		`SELECT dedupe_key FROM deals WHERE url = ? AND substr(dedupe_key, 1, length(?)) = ?
+		 ORDER BY last_seen_at DESC, id DESC LIMIT 1`, url, prefix, prefix).Scan(&key)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}

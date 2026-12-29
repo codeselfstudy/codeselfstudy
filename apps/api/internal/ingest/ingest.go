@@ -256,8 +256,10 @@ func (h *Handlers) Ingest(c *echo.Context) error {
 			if len(page) == 0 {
 				continue
 			}
-			mined := expiry.Mine(page)
-			if mined.Title != "" {
+			mined := expiry.MineHumbleBundle(d.URL, page)
+			if mined.Title == "" {
+				mined = expiry.Mine(page)
+			} else {
 				// The page is the vendor's full record of this offer. The
 				// email's version is weaker here, not stronger: Humble's
 				// emails are images, so extraction had little but the link
@@ -303,11 +305,11 @@ func (h *Handlers) Ingest(c *echo.Context) error {
 	for i, d := range deals {
 		key := store.DedupeKey(email.From, d.Title)
 		// A Humble bundle is identified by its page, not its title: earlier
-		// emails may have stored it under another wording, and that row must be
-		// refreshed rather than announced a second time.
+		// emails from this sender may have stored it under another wording, and
+		// that row must be refreshed rather than announced a second time.
 		if canonical, ok := expiry.HumbleBundleURL(d.URL); ok {
 			d.URL = canonical
-			existing, err := h.store.DedupeKeyByURL(ctx, canonical)
+			existing, err := h.store.DedupeKeyByURL(ctx, email.From, canonical)
 			if err != nil {
 				return err
 			}

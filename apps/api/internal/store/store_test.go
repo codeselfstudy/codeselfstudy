@@ -530,9 +530,12 @@ func TestDedupeKeyByURL(t *testing.T) {
 	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
 	set := fixedClock(s, t0)
 	e := mustInsertEmail(t, s, "<du@x>")
-	const url = "https://www.humblebundle.com/books/python-books"
+	const (
+		url  = "https://www.humblebundle.com/books/python-books"
+		from = "Humble Bundle <contact@mailer.humblebundle.com>"
+	)
 
-	if got, err := s.DedupeKeyByURL(ctx, url); err != nil || got != "" {
+	if got, err := s.DedupeKeyByURL(ctx, from, url); err != nil || got != "" {
 		t.Fatalf("unknown URL: key=%q err=%v, want empty and no error", got, err)
 	}
 	// Two rows for one page, left by earlier wordings: the latest one wins.
@@ -542,8 +545,14 @@ func TestDedupeKeyByURL(t *testing.T) {
 			t.Fatalf("UpsertDeal: %v", err)
 		}
 	}
-	if got, err := s.DedupeKeyByURL(ctx, url); err != nil || got != "humblebundle.com|pythonbooks" {
+	if got, err := s.DedupeKeyByURL(ctx, from, url); err != nil || got != "humblebundle.com|pythonbooks" {
 		t.Errorf("DedupeKeyByURL = %q, %v; want the most recently seen key", got, err)
+	}
+	// Another sender linking to the same page must not reach those rows.
+	for _, other := range []string{"x@evil.example", "x@humblebundle.com.evil.example", ""} {
+		if got, err := s.DedupeKeyByURL(ctx, other, url); err != nil || got != "" {
+			t.Errorf("DedupeKeyByURL(from %q) = %q, %v; want no match", other, got, err)
+		}
 	}
 }
 

@@ -2,9 +2,12 @@ package expiry
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 )
+
+const bundleURL = "https://www.humblebundle.com/books/python-books"
 
 // flightScript wraps page data the way Next.js inlines it.
 func flightScript(text string) string {
@@ -23,8 +26,8 @@ const bundleData = `f:["$","section",null,{"note":"ends on %endDate","children":
 func TestMineHumbleBundlePage(t *testing.T) {
 	want := Result{Title: "Humble Tech Book Bundle: Python by O'Reilly", EndsAt: "2027-01-18", Price: "$5–$25"}
 
-	if got := Mine(page(flightScript(bundleData))); got != want {
-		t.Errorf("Mine = %+v, want %+v", got, want)
+	if got := MineHumbleBundle(bundleURL, page(flightScript(bundleData))); got != want {
+		t.Errorf("MineHumbleBundle = %+v, want %+v", got, want)
 	}
 
 	// Next.js may split the data across scripts at any point, and mixes in
@@ -32,14 +35,29 @@ func TestMineHumbleBundlePage(t *testing.T) {
 	cut := len(bundleData) / 2
 	split := `<script>(self.__next_f=self.__next_f||[]).push([0])</script><script>self.__next_f.push([0]);</script>` +
 		flightScript(bundleData[:cut]) + flightScript(bundleData[cut:])
-	if got := Mine(page(split)); got != want {
-		t.Errorf("Mine(split) = %+v, want %+v", got, want)
+	if got := MineHumbleBundle(bundleURL, page(split)); got != want {
+		t.Errorf("MineHumbleBundle(split) = %+v, want %+v", got, want)
 	}
 
-	// The bundle's own record beats generic markup on the same page.
-	jsonLD := `<script type="application/ld+json">{"priceValidUntil":"2026-08-01","price":"99","priceCurrency":"USD"}</script>`
-	if got := Mine(page(jsonLD + flightScript(bundleData))); got != want {
-		t.Errorf("Mine(with JSON-LD) = %+v, want %+v", got, want)
+	// The same data served from anywhere else is not Humble's record.
+	for _, u := range []string{"https://evil.example/books/python-books", "https://www.humblebundle.com/books", ""} {
+		if got := MineHumbleBundle(u, page(flightScript(bundleData))); got != (Result{}) {
+			t.Errorf("MineHumbleBundle(%q) = %+v, want nothing", u, got)
+		}
+	}
+}
+
+func TestMineHumbleBundleBoundsBrokenRecords(t *testing.T) {
+	// Records that never close make every try scan to the end of the page. The
+	// good record after the limit staying unread shows the tries are capped.
+	broken := strings.Repeat(`"bundlePage":{"a":`, maxBundleRecords)
+	good := `"bundlePage":{"title":"T"}`
+	if got := MineHumbleBundle(bundleURL, page(flightScript(broken+"!"+good))); got != (Result{}) {
+		t.Errorf("got %+v, want nothing after %d broken records", got, maxBundleRecords)
+	}
+	oneFewer := strings.Repeat(`"bundlePage":{"a":`, maxBundleRecords-1)
+	if got := MineHumbleBundle(bundleURL, page(flightScript(oneFewer+"!"+good))); got.Title != "T" {
+		t.Errorf("got %+v, want the good record within the limit", got)
 	}
 }
 
@@ -70,8 +88,8 @@ func TestMineHumbleUnusableData(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := Mine(page(flightScript(tc.data))); got != tc.want {
-				t.Errorf("Mine = %+v, want %+v", got, tc.want)
+			if got := MineHumbleBundle(bundleURL, page(flightScript(tc.data))); got != tc.want {
+				t.Errorf("MineHumbleBundle = %+v, want %+v", got, tc.want)
 			}
 		})
 	}

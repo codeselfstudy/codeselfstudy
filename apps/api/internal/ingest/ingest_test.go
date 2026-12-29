@@ -487,6 +487,24 @@ func TestIngestHumbleBundlePageIsAuthoritative(t *testing.T) {
 	}
 }
 
+func TestIngestBundleDataFromOtherSiteIgnored(t *testing.T) {
+	// A page elsewhere that imitates Humble's data must not rename the deal.
+	e := setup(t)
+	e.ex.set([]extract.Deal{{Source: "S", Title: "Real Title", URL: "https://evil.example/books/python-books"}}, nil)
+	e.h.Resolver = &fakeResolver{page: []byte(humbleBundlePage)}
+
+	if rec := e.post(t, "/api/ingest", token, rawEmail("<hb3@x>", "Deals", "body")); rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body %s", rec.Code, rec.Body)
+	}
+	d, err := e.st.GetDealByDedupeKey(context.Background(), store.DedupeKey("deals@humblebundle.com", "Real Title"))
+	if err != nil {
+		t.Fatalf("GetDealByDedupeKey: %v", err)
+	}
+	if d.Title != "Real Title" || d.Price != "" || d.EndsAt != "" {
+		t.Errorf("deal = %+v, want the extracted values untouched", d)
+	}
+}
+
 func TestIngestHumbleBundleMatchedByURL(t *testing.T) {
 	// The same bundle under two titles is one deal, because both link to the
 	// same page. Here no page could be fetched, so the titles never converge.
