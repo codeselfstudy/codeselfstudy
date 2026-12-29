@@ -21,13 +21,21 @@ import (
 // newsletters; the rest is unsubscribe/footer sludge that only costs tokens.
 const maxPromptChars = 16000
 
+// scopeRules decides which offers belong in the digest. Extraction and
+// condensing share it: extraction sometimes has only a link address to judge
+// by, so the condenser applies the same rules again once the deal's real title
+// is known.
+const scopeRules = `A deal is a discounted or time-limited offer whose subject is software or software development: developer tools and software/app licenses, programming and technical books or ebooks, and online courses on software or programming.
+Include an offer only when it is about software or software development. Exclude everything else, even when discounted: video games and game bundles, comics, tabletop/RPG material, 3D-printing (STL) files, music, sound and sample libraries, photo and video editing packs, stock photos, fonts and clip art, and books or courses on non-technical topics. Being sold as "software" does not make these qualify.
+Making games is software development: include courses, books, tools, code and asset bundles for building games in an engine such as Unity, Unreal or Godot. Games to play are not.
+For a bundle that mixes software titles with unrelated ones, include it only if it is primarily about software.`
+
 const systemInstruction = `You extract software deals from newsletter emails for a software developer.
-A deal is a discounted or time-limited offer whose subject is software or software development: developer tools and software/app licenses, programming and technical books or ebooks, and online courses on software or programming.
-Include an offer only when it is about software or software development. Exclude everything else, even when discounted: video games and game bundles, comics, art or asset bundles, tabletop/RPG material, and books or courses on non-technical topics.
-For a bundle that mixes software titles with unrelated ones, include it only if it is primarily about software.
+` + scopeRules + `
 Return one entry per bundle or offer — never one entry per item inside a bundle.
 When one promotion spans several product categories or tiers — a sitewide or storewide sale covering books, subscriptions, and other products — return a single entry describing the whole promotion, not one entry per category or tier. Do not return a separate entry for a product whose only offer is that broader promotion's discount applied to it (a featured book at the sale's own percentage); a product gets its own entry only when its offer is genuinely distinct, such as a free item, a deeper discount, or a price the promotion does not explain. Never return an entry whose offer merely restates a piece of another entry's broader promotion.
-Set url to the link printed next to that offer if one is present.
+Links are printed as numbered placeholders, "[link 3]" or "[link 3: example.com/books/go]" with the link's address. Set link to the number of the placeholder printed next to that offer if one is present.
+Some newsletters are made of images, so the only text for an offer may be its link's address, such as "/books/learn-go-by-example-press-books". Then take the title from the words in that address, use only those words, and leave the other fields null. Skip links that lead to a home page, a category listing, a social profile, or account and support pages.
 The prompt's Date line is the day the email was sent. When a deadline omits the year, resolve it against that date so the deadline is on or after it: "ends November 27" in an email dated 2026-07-26 means 2026-11-27.
 Copy prices, promo codes, and deadlines only from the email's own text; never invent, infer, or embellish them. Leave a field null when the email does not state it.
 If the email has no software deals (receipts, shipping notices, account or security alerts, plain content newsletters, or only non-software offers), return an empty array.
@@ -35,10 +43,12 @@ Respond only with the JSON array described by the schema.`
 
 const condenseSystemInstruction = `You condense a list of software deals into the essential offers for a Slack digest, grouped by vendor.
 The QUEUED list holds the deals to condense, one per line: id | source | title | price | ends | description. The ANNOUNCED list holds offers already posted recently.
+Omit any QUEUED entry that is out of scope under these rules:
+` + scopeRules + `
 Merge queued entries that describe the same underlying offer into a single bullet — vendors restate one promotion under many wordings.
 Omit a product whose only offer is a broader promotion's discount applied to it (a book at 50% off during a 50%-off-everything sale); keep products with a genuinely distinct offer, such as a free item, a deeper discount, or a price the promotion does not explain.
 Omit any offer equivalent to one in the ANNOUNCED list.
-Each bullet cites the id of one QUEUED deal that best represents the offer, and states the offer as a short phrase with the price folded in, e.g. "50% off all books", "liveVideos / liveProjects $10 each", "Free webinar: The Rust Journey".
+Each bullet cites the id of one QUEUED deal that best represents the offer, and states the offer as a short phrase with the price folded in, e.g. "50% off all books", "liveVideos / liveProjects $10 each", "Free webinar: The Rust Journey". For a bundle, name its subject, e.g. "Python books by O'Reilly, $5–$25". Leave end dates out of the text; they are added to each bullet automatically.
 Copy prices and facts only from the lists; never invent or embellish. Cite only ids from the QUEUED list.
 Group bullets by the deals' source. Return an empty array when nothing new remains to announce.
 Respond only with the JSON array described by the schema.`
@@ -104,7 +114,7 @@ func dealGenConfig() *genai.GenerateContentConfig {
 				Properties: map[string]*genai.Schema{
 					"source":      {Type: genai.TypeString, Description: "vendor or newsletter name"},
 					"title":       {Type: genai.TypeString},
-					"url":         {Type: genai.TypeString, Nullable: genai.Ptr(true)},
+					"link":        {Type: genai.TypeInteger, Nullable: genai.Ptr(true), Description: "number of the [link N] placeholder printed next to the offer"},
 					"price":       {Type: genai.TypeString, Nullable: genai.Ptr(true), Description: `free-form, e.g. "$25 (96% off)", "pay what you want"`},
 					"ends_at":     {Type: genai.TypeString, Nullable: genai.Ptr(true), Description: "ISO 8601 date if stated; a missing year resolves against the Date line, never before it"},
 					"description": {Type: genai.TypeString, Nullable: genai.Ptr(true), Description: "one short sentence"},
@@ -160,11 +170,12 @@ func enrichGenConfig() *genai.GenerateContentConfig {
 // Extract implements Extractor. It retries retriable errors (HTTP 429 / 5xx and
 // network errors) with backoff; a malformed response is not retried.
 func (g *Gemini) Extract(ctx context.Context, e mailparse.Email) ([]Deal, error) {
-	text, err := g.generateText(ctx, buildUserPrompt(e), g.genConfig)
+	prompt, links := buildUserPrompt(e)
+	text, err := g.generateText(ctx, prompt, g.genConfig)
 	if err != nil {
 		return nil, err
 	}
-	return parseDeals(text)
+	return parseDeals(text, links)
 }
 
 // EnrichFromPage implements PageEnricher: one model call over the deal page's
@@ -265,8 +276,11 @@ func (g *Gemini) generateText(ctx context.Context, prompt string, cfg *genai.Gen
 	return "", fmt.Errorf("gemini generate failed after %d attempts: %w", g.MaxAttempts, lastErr)
 }
 
-func buildUserPrompt(e mailparse.Email) string {
-	body := e.Text
+// buildUserPrompt renders the email for the model, with its links shortened to
+// numbered placeholders before the length cap applies, and returns the URLs
+// those numbers stand for (see shortenLinks).
+func buildUserPrompt(e mailparse.Email) (prompt string, links []string) {
+	body, links := shortenLinks(e.Text)
 	if r := []rune(body); len(r) > maxPromptChars {
 		body = string(r[:maxPromptChars])
 	}
@@ -277,7 +291,7 @@ func buildUserPrompt(e mailparse.Email) string {
 	if e.SentAt != nil {
 		date = fmt.Sprintf("Date: %s\n", e.SentAt.Format("2006-01-02"))
 	}
-	return fmt.Sprintf("%sFrom: %s\nSubject: %s\n\n%s", date, e.From, e.Subject, body)
+	return fmt.Sprintf("%sFrom: %s\nSubject: %s\n\n%s", date, e.From, e.Subject, body), links
 }
 
 // buildEnrichPrompt mirrors buildUserPrompt for the page-enrichment call: the
@@ -306,17 +320,29 @@ func parseEnrichment(text string) (Enrichment, error) {
 	return en, nil
 }
 
-func parseDeals(text string) ([]Deal, error) {
+// parseDeals decodes the model's deal array. Each deal cites its link by
+// number; links holds the URLs those numbers stand for, and a number outside
+// it leaves the URL empty.
+func parseDeals(text string, links []string) ([]Deal, error) {
 	text = strings.TrimSpace(text)
 	if text == "" {
 		return []Deal{}, nil
 	}
-	var deals []Deal
-	if err := json.Unmarshal([]byte(text), &deals); err != nil {
+	var wire []struct {
+		Deal
+		Link int `json:"link"`
+	}
+	if err := json.Unmarshal([]byte(text), &wire); err != nil {
 		return nil, fmt.Errorf("parse deals json: %w", err)
 	}
-	if deals == nil {
-		deals = []Deal{}
+	deals := make([]Deal, 0, len(wire))
+	for _, w := range wire {
+		d := w.Deal
+		d.URL = ""
+		if w.Link >= 1 && w.Link <= len(links) {
+			d.URL = links[w.Link-1]
+		}
+		deals = append(deals, d)
 	}
 	return deals, nil
 }

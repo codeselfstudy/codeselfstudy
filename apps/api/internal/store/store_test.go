@@ -3,6 +3,7 @@ package store_test
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -159,6 +160,7 @@ func TestUpsertDealBumpsSeenCountAndCoalesces(t *testing.T) {
 
 func TestUpsertDealClearEndsAt(t *testing.T) {
 	s := newStore(t)
+	fixedClock(s, time.Date(2025, 11, 20, 0, 0, 0, 0, time.UTC)) // before the deadline
 	e := mustInsertEmail(t, s, "<clr@x>")
 	key := store.DedupeKey("deals@humblebundle.com", "MEAP Book")
 	past := time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -209,7 +211,7 @@ func seedPostedDeal(t *testing.T, s *store.Store, set func(time.Time), emailID i
 	if err != nil || !ok {
 		t.Fatalf("seed ClaimDigest: ok=%v err=%v", ok, err)
 	}
-	if err := s.MarkDigestPosted(ctx, id, []int64{row.ID}); err != nil {
+	if err := s.MarkDigestPosted(ctx, id, []int64{row.ID}, nil); err != nil {
 		t.Fatalf("seed MarkDigestPosted: %v", err)
 	}
 	return key
@@ -358,7 +360,7 @@ func TestClaimDigestIntervalSuppressionAndForce(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("claim: ok=%v err=%v", ok, err)
 	}
-	if err := s.MarkDigestPosted(ctx, id, nil); err != nil {
+	if err := s.MarkDigestPosted(ctx, id, nil, nil); err != nil {
 		t.Fatalf("MarkDigestPosted: %v", err)
 	}
 
@@ -451,11 +453,148 @@ func TestMarkDigestPostedStampsAllDeals(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("ClaimDigest: ok=%v err=%v", ok, err)
 	}
-	if err := s.MarkDigestPosted(ctx, id, ids); err != nil {
+	if err := s.MarkDigestPosted(ctx, id, ids, []byte(`{"blocks":[]}`)); err != nil {
 		t.Fatalf("MarkDigestPosted: %v", err)
 	}
 	if left, _ := s.UnpostedDeals(ctx, 0); len(left) != 0 {
 		t.Fatalf("all deals should be stamped, %d still unposted", len(left))
+	}
+}
+
+func TestMarkDigestPostedKeepsPayload(t *testing.T) {
+	d := openMigrated(t, filepath.Join(t.TempDir(), "test.db"))
+	t.Cleanup(func() { d.Close() })
+	s := store.New(d)
+
+	for _, tc := range []struct {
+		name    string
+		payload []byte
+		want    sql.NullString
+	}{
+		{"sent message", []byte(`{"blocks":[]}`), sql.NullString{String: `{"blocks":[]}`, Valid: true}},
+		{"nothing sent", nil, sql.NullString{}},
+	} {
+		id, ok, err := s.ClaimDigest(ctx, testInterval, testStale, true)
+		if err != nil || !ok {
+			t.Fatalf("%s: ClaimDigest: ok=%v err=%v", tc.name, ok, err)
+		}
+		if err := s.MarkDigestPosted(ctx, id, nil, tc.payload); err != nil {
+			t.Fatalf("%s: MarkDigestPosted: %v", tc.name, err)
+		}
+		var got sql.NullString
+		if err := d.QueryRowContext(ctx, `SELECT payload FROM digests WHERE id = ?`, id).Scan(&got); err != nil {
+			t.Fatalf("%s: read payload: %v", tc.name, err)
+		}
+		if got != tc.want {
+			t.Errorf("%s: payload = %+v, want %+v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestUpsertDealForgetsPassedDeadline(t *testing.T) {
+	// An offer sighted again after its stored deadline is running again. Kept,
+	// the old date would hide it from every digest as expired.
+	s := newStore(t)
+	set := fixedClock(s, time.Date(2026, 12, 20, 18, 0, 0, 0, time.UTC))
+	e := mustInsertEmail(t, s, "<fp@x>")
+	key := store.DedupeKey("deals@manning.com", "Half off everything")
+	sight := func(endsAt string) string {
+		t.Helper()
+		d := store.Deal{EmailID: e.ID, DedupeKey: key, Source: "Manning", Title: "Half off everything", EndsAt: endsAt}
+		if err := s.UpsertDeal(ctx, d, time.Time{}); err != nil {
+			t.Fatalf("UpsertDeal: %v", err)
+		}
+		got, err := s.GetDealByDedupeKey(ctx, key)
+		if err != nil {
+			t.Fatalf("GetDealByDedupeKey: %v", err)
+		}
+		return got.EndsAt
+	}
+
+	sight("2026-12-28")
+	// 05:00 UTC on the 29th: the 28th is not over on the Pacific coast.
+	set(time.Date(2026, 12, 29, 5, 0, 0, 0, time.UTC))
+	if got := sight(""); got != "2026-12-28" {
+		t.Errorf("during the last day: EndsAt = %q, want 2026-12-28 kept", got)
+	}
+	set(time.Date(2026, 12, 29, 18, 0, 0, 0, time.UTC))
+	if got := sight(""); got != "" {
+		t.Errorf("after the deadline: EndsAt = %q, want cleared", got)
+	}
+	if got := sight("2027-01-05"); got != "2027-01-05" {
+		t.Errorf("new deadline: EndsAt = %q, want 2027-01-05", got)
+	}
+}
+
+func TestUpsertDealRefreshTitle(t *testing.T) {
+	s := newStore(t)
+	e := mustInsertEmail(t, s, "<rt@x>")
+	for _, step := range []struct {
+		title   string
+		refresh bool
+		want    string
+	}{
+		{"First guess", false, "First guess"},
+		{"Another guess", false, "First guess"},
+		{"Title from the page", true, "Title from the page"},
+		{"A later guess", false, "Title from the page"},
+	} {
+		d := store.Deal{EmailID: e.ID, DedupeKey: "k", Source: "S", Title: step.title, RefreshTitle: step.refresh}
+		if err := s.UpsertDeal(ctx, d, time.Time{}); err != nil {
+			t.Fatalf("UpsertDeal: %v", err)
+		}
+		got, err := s.GetDealByDedupeKey(ctx, "k")
+		if err != nil {
+			t.Fatalf("GetDealByDedupeKey: %v", err)
+		}
+		if got.Title != step.want {
+			t.Errorf("after %q (refresh=%v): Title = %q, want %q", step.title, step.refresh, got.Title, step.want)
+		}
+	}
+}
+
+func TestDedupeKeyByURL(t *testing.T) {
+	s := newStore(t)
+	t0 := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	set := fixedClock(s, t0)
+	e := mustInsertEmail(t, s, "<du@x>")
+	const (
+		url  = "https://www.humblebundle.com/books/python-books"
+		from = "Humble Bundle <contact@mailer.humblebundle.com>"
+	)
+
+	if got, err := s.DedupeKeyByURL(ctx, from, url); err != nil || got != "" {
+		t.Fatalf("unknown URL: key=%q err=%v, want empty and no error", got, err)
+	}
+	// Two rows for one page, left by earlier wordings: the latest one wins.
+	for i, key := range []string{"humblebundle.com|python", "humblebundle.com|pythonbooks"} {
+		set(t0.Add(time.Duration(i) * time.Hour))
+		if err := s.UpsertDeal(ctx, store.Deal{EmailID: e.ID, DedupeKey: key, Source: "Humble", Title: key, URL: url}, time.Time{}); err != nil {
+			t.Fatalf("UpsertDeal: %v", err)
+		}
+	}
+	if got, err := s.DedupeKeyByURL(ctx, from, url); err != nil || got != "humblebundle.com|pythonbooks" {
+		t.Errorf("DedupeKeyByURL = %q, %v; want the most recently seen key", got, err)
+	}
+	// Rows from before URLs were canonicalized still carry tracking parameters.
+	for i, legacy := range []string{"?hmb_source=email&hmb_medium=x", "/", "/?hmb_source=email"} {
+		page := fmt.Sprintf("https://www.humblebundle.com/books/legacy-%d", i)
+		key := fmt.Sprintf("humblebundle.com|legacy%d", i)
+		if err := s.UpsertDeal(ctx, store.Deal{EmailID: e.ID, DedupeKey: key, Source: "Humble", Title: key, URL: page + legacy}, time.Time{}); err != nil {
+			t.Fatalf("UpsertDeal: %v", err)
+		}
+		if got, err := s.DedupeKeyByURL(ctx, from, page); err != nil || got != key {
+			t.Errorf("stored %q: DedupeKeyByURL = %q, %v; want %q", page+legacy, got, err, key)
+		}
+	}
+	if got, err := s.DedupeKeyByURL(ctx, from, "https://www.humblebundle.com/books/legacy"); err != nil || got != "" {
+		t.Errorf("address prefix: DedupeKeyByURL = %q, %v; want no match", got, err)
+	}
+	// Another sender linking to the same page must not reach those rows.
+	for _, other := range []string{"x@evil.example", "x@humblebundle.com.evil.example", ""} {
+		if got, err := s.DedupeKeyByURL(ctx, other, url); err != nil || got != "" {
+			t.Errorf("DedupeKeyByURL(from %q) = %q, %v; want no match", other, got, err)
+		}
 	}
 }
 

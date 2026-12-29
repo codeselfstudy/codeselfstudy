@@ -2,7 +2,7 @@
   {
     "source": "Humble Bundle",
     "title": "Humble Programming Bundle",
-    "url": "https://humblebundle.com/books/prog",
+    "link": 1,
     "price": "$25 (96% off)",
     "ends_at": "2026-07-27",
     "description": "15 ebooks, pay what you want."

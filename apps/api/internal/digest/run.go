@@ -5,10 +5,13 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/codeselfstudy/codeselfstudy/apps/api/internal/expiry"
 	"github.com/codeselfstudy/codeselfstudy/apps/api/internal/store"
 )
 
 // Run posts a digest of unposted deals to Slack, at most once per interval.
+//
+// Deals whose deadline has passed are left out (see dropExpired).
 //
 // It atomically claims the digest slot (see store.ClaimDigest); if another caller
 // holds a live claim or a digest was posted within interval (unless force), it
@@ -46,6 +49,11 @@ func Run(ctx context.Context, s *store.Store, poster WebhookPoster, interval, st
 		_ = s.DeleteDigest(ctx, digestID)
 		return false, fmt.Errorf("load unposted deals: %w", err)
 	}
+	// One clock reading decides both which deals are open and how their deadlines
+	// render. Condensing takes a while, and a deal must not expire in between and
+	// go out with its deadline missing.
+	now := s.Now()
+	deals = dropExpired(deals, now)
 	if len(deals) == 0 {
 		if err := s.DeleteDigest(ctx, digestID); err != nil {
 			return false, fmt.Errorf("release empty claim: %w", err)
@@ -69,13 +77,13 @@ func Run(ctx context.Context, s *store.Store, poster WebhookPoster, interval, st
 		case countBullets(groups) == 0:
 			allSuppressed = true
 		default:
-			if body, cerr = buildCondensedBlocks(groups, shown, len(deals)-len(shown)); cerr != nil {
+			if body, cerr = buildCondensedBlocks(groups, shown, len(deals)-len(shown), now); cerr != nil {
 				body, condenseErr = nil, cerr
 			}
 		}
 	}
 	if body == nil && !allSuppressed {
-		body, err = BuildBlocks(deals, s.Now())
+		body, err = BuildBlocks(deals, now)
 		if err != nil {
 			_ = s.DeleteDigest(ctx, digestID)
 			return false, fmt.Errorf("build blocks: %w", err)
@@ -102,11 +110,28 @@ func Run(ctx context.Context, s *store.Store, poster WebhookPoster, interval, st
 	// sent.
 	const markAttempts = 3
 	for attempt := 1; ; attempt++ {
-		if err := s.MarkDigestPosted(ctx, digestID, ids); err == nil {
+		if err := s.MarkDigestPosted(ctx, digestID, ids, body); err == nil {
 			return !allSuppressed, condenseErr
 		} else if attempt == markAttempts {
 			return !allSuppressed, fmt.Errorf("posted to slack but failed to mark digest posted after %d attempts: %w", markAttempts, err)
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+// dropExpired returns the deals still open at now. Ingest already rejects a
+// deadline that was impossible on the day the email was sent, so a stored date
+// that has passed by posting time means the offer really ended while queued.
+//
+// Dropped deals are not marked posted: they were never announced, so they must
+// not suppress a later announcement. They stay in the queue unseen, and return
+// if the vendor extends or repeats the offer (see store.UpsertDeal).
+func dropExpired(deals []store.Deal, now time.Time) []store.Deal {
+	var open []store.Deal
+	for _, d := range deals {
+		if !expiry.Expired(d.EndsAt, now) {
+			open = append(open, d)
+		}
+	}
+	return open
 }

@@ -2,9 +2,10 @@
 // deal extraction. It is intentionally small and framework-free.
 //
 // Unlike a generic html-to-text library it renders anchors as "text (href)" so
-// that deal URLs survive into the text the model sees, drops <style>/<script>/
-// <head>, maps block elements and <br> to line breaks, and collapses runs of
-// whitespace.
+// that deal URLs survive into the text the model sees, renders images as their
+// alt text (many newsletters are nothing but linked images), drops <style>/
+// <script>/<head>, maps block elements and <br> to line breaks, and collapses
+// runs of whitespace.
 package htmltext
 
 import (
@@ -59,6 +60,10 @@ func walk(n *html.Node, b *strings.Builder) {
 			writeAnchor(n, b)
 			return
 		}
+		if n.DataAtom == atom.Img {
+			writeAlt(n, b)
+			return
+		}
 		if blockElements[n.DataAtom] {
 			b.WriteByte('\n')
 		}
@@ -73,7 +78,7 @@ func walk(n *html.Node, b *strings.Builder) {
 
 // writeAnchor renders <a> as "text (href)" when the href is an http(s) URL and
 // differs from the link text. A link with no text but an http href emits the
-// bare URL so it is not lost (common for image buttons).
+// bare URL so it is not lost (common for image buttons without alt text).
 func writeAnchor(n *html.Node, b *strings.Builder) {
 	var inner strings.Builder
 	for c := n.FirstChild; c != nil; c = c.NextSibling {
@@ -104,6 +109,19 @@ func writeAnchor(n *html.Node, b *strings.Builder) {
 		b.WriteString(text)
 	}
 	b.WriteByte(' ')
+}
+
+// writeAlt renders an image as its alt text. Decorative images and tracking
+// pixels carry an empty alt and render as nothing.
+func writeAlt(n *html.Node, b *strings.Builder) {
+	for _, a := range n.Attr {
+		if a.Key == "alt" {
+			if alt := collapseInline(a.Val); alt != "" {
+				b.WriteString(" " + alt + " ")
+			}
+			return
+		}
+	}
 }
 
 // spacify collapses whitespace runs in a text node to single spaces. A single

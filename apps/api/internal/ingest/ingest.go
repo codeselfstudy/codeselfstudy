@@ -3,6 +3,7 @@ package ingest
 import (
 	"context"
 	"crypto/subtle"
+	"database/sql"
 	"errors"
 	"io"
 	"net/http"
@@ -196,6 +197,7 @@ func (h *Handlers) Ingest(c *echo.Context) error {
 		ref = *email.SentAt
 	}
 	cleared := make([]bool, len(deals))
+	titleFromPage := make([]bool, len(deals))
 	for i := range deals {
 		d := &deals[i]
 		if d.EndsAt != "" && !expiry.OnOrAfter(d.EndsAt, ref) {
@@ -232,10 +234,15 @@ func (h *Handlers) Ingest(c *echo.Context) error {
 				defer wg.Done()
 				defer func() { <-sem }()
 				d := &deals[i]
-				if d.EndsAt != "" && d.Price != "" {
+				_, isBundle := expiry.HumbleBundleURL(d.URL)
+				if d.EndsAt != "" && d.Price != "" && !isBundle {
 					// Nothing left to mine; only the clean URL is wanted.
 					d.URL, errs[i] = h.Resolver.Resolve(rctx, d.URL)
-					return
+					if _, isBundle = expiry.HumbleBundleURL(d.URL); !isBundle {
+						return
+					}
+					// The link was a tracker for a Humble bundle, whose page
+					// outranks what the email said (see below).
 				}
 				d.URL, pages[i], errs[i] = h.Resolver.ResolvePage(rctx, d.URL)
 			}()
@@ -255,7 +262,23 @@ func (h *Handlers) Ingest(c *echo.Context) error {
 			if len(page) == 0 {
 				continue
 			}
-			mined := expiry.Mine(page)
+			mined := expiry.MineHumbleBundle(d.URL, page)
+			if mined.Title == "" {
+				mined = expiry.Mine(page)
+			} else {
+				// The page is the vendor's full record of this offer. The
+				// email's version is weaker here, not stronger: Humble's
+				// emails are images, so extraction had little but the link
+				// address to go on.
+				d.Title = mined.Title
+				titleFromPage[i] = true
+				if mined.Price != "" {
+					d.Price = mined.Price
+				}
+				if mined.EndsAt != "" && expiry.OnOrAfter(mined.EndsAt, ref) {
+					d.EndsAt = "" // refilled from the page just below
+				}
+			}
 			if d.EndsAt == "" {
 				// The page's structured data gets the same skepticism as
 				// the extractor: shop pages routinely carry a stale
@@ -287,9 +310,16 @@ func (h *Handlers) Ingest(c *echo.Context) error {
 
 	repostCutoff := h.store.Now().Add(-h.cfg.RepostAfter)
 	for i, d := range deals {
+		key := store.DedupeKey(email.From, d.Title)
+		if canonical, ok := expiry.HumbleBundleURL(d.URL); ok {
+			d.URL = canonical
+			if key, err = h.humbleKey(ctx, email.From, d.Title, canonical); err != nil {
+				return err
+			}
+		}
 		if err := h.store.UpsertDeal(ctx, store.Deal{
 			EmailID:     stored.ID,
-			DedupeKey:   store.DedupeKey(email.From, d.Title),
+			DedupeKey:   key,
 			Source:      d.Source,
 			Title:       d.Title,
 			URL:         d.URL,
@@ -299,6 +329,9 @@ func (h *Handlers) Ingest(c *echo.Context) error {
 			// A rejected deadline that nothing refilled must overwrite a
 			// stored one — the stored copy is the same bad date.
 			ClearEndsAt: cleared[i] && d.EndsAt == "",
+			// The row may have been stored under a title guessed from an
+			// earlier email; the page's own title replaces it.
+			RefreshTitle: titleFromPage[i],
 		}, repostCutoff); err != nil {
 			return err
 		}
@@ -325,6 +358,33 @@ func (h *Handlers) Ingest(c *echo.Context) error {
 		DigestPosted:   posted,
 		Forced:         force,
 	})
+}
+
+// humbleKey returns the dedupe key for a Humble bundle, which is identified by
+// its page (canonical, from expiry.HumbleBundleURL) and not by its title. An
+// earlier email from this sender may have stored the bundle under another
+// wording, and that row must be refreshed rather than announced a second time.
+// The reverse also happens: when the title already belongs to a different
+// bundle, the page's address becomes the key so the two stay separate deals.
+func (h *Handlers) humbleKey(ctx context.Context, from, title, canonical string) (string, error) {
+	existing, err := h.store.DedupeKeyByURL(ctx, from, canonical)
+	if err != nil || existing != "" {
+		return existing, err
+	}
+	key := store.DedupeKey(from, title)
+	taken, err := h.store.GetDealByDedupeKey(ctx, key)
+	if errors.Is(err, sql.ErrNoRows) {
+		return key, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if other, ok := expiry.HumbleBundleURL(taken.URL); ok && other != canonical {
+		// The address is appended as is: DedupeKey drops punctuation, which
+		// would give /books/a-b and /books/ab the same key.
+		return store.DedupeKey(from, "") + canonical, nil
+	}
+	return key, nil
 }
 
 // enrichFromPage runs the model over the deal page's text to fill d.EndsAt

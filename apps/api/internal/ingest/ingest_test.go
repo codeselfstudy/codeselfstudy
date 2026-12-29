@@ -454,6 +454,194 @@ func TestIngestFillsEndsAtFromPage(t *testing.T) {
 	}
 }
 
+// humbleBundlePage is a Humble bundle page's data, in the inline-script form
+// the site ships it in.
+const humbleBundlePage = `<html><head></head><body><script>self.__next_f.push([1,"{\"bundlePage\":{` +
+	`\"title\":\"Humble Tech Book Bundle: Python by O'Reilly\",\"endDate\":\"2026-08-10T18:00:00.000Z\",` +
+	`\"tiers\":[{\"price\":{\"amount\":5,\"currencyCode\":\"USD\"}},{\"price\":{\"amount\":25,\"currencyCode\":\"USD\"}}]}}"])</script></body></html>`
+
+func TestIngestHumbleBundlePageIsAuthoritative(t *testing.T) {
+	// The extracted title, price and deadline were guessed from a link address;
+	// the bundle's own page replaces all three, even though none was missing.
+	e := setup(t)
+	e.ex.set([]extract.Deal{{
+		Source: "Humble", Title: "Python Oreilly Books", URL: "https://www.humblebundle.com/books/python-books",
+		Price: "pay what you want", EndsAt: "2026-07-30",
+	}}, nil)
+	en := &fakeEnricher{}
+	e.h.Resolver = &fakeResolver{page: []byte(humbleBundlePage)}
+	e.h.Enricher = en
+
+	if rec := e.post(t, "/api/ingest", token, rawEmail("<hb1@x>", "Deals", "body")); rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body %s", rec.Code, rec.Body)
+	}
+	d, err := e.st.GetDealByDedupeKey(context.Background(), store.DedupeKey("deals@humblebundle.com", "Humble Tech Book Bundle: Python by O'Reilly"))
+	if err != nil {
+		t.Fatalf("GetDealByDedupeKey: %v", err)
+	}
+	if d.Title != "Humble Tech Book Bundle: Python by O'Reilly" || d.Price != "$5–$25" || d.EndsAt != "2026-08-10" {
+		t.Errorf("deal = %+v, want the page's title, price and deadline", d)
+	}
+	if en.calls != 0 {
+		t.Errorf("enricher calls = %d, want 0 (the page had everything)", en.calls)
+	}
+}
+
+func TestIngestHumbleBundleBehindTracker(t *testing.T) {
+	// The email stated a price and a deadline, so its link would normally only
+	// be resolved. It leads to a Humble bundle, so the page is read after all.
+	e := setup(t)
+	e.ex.set([]extract.Deal{{
+		Source: "Humble", Title: "Python Books", URL: "https://t.example/opaque", Price: "$1", EndsAt: "2026-07-30",
+	}}, nil)
+	e.h.Resolver = &fakeResolver{
+		page:  []byte(humbleBundlePage),
+		byURL: map[string]string{"https://t.example/opaque": "https://www.humblebundle.com/books/python-books"},
+	}
+
+	if rec := e.post(t, "/api/ingest", token, rawEmail("<hb4@x>", "Deals", "body")); rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body %s", rec.Code, rec.Body)
+	}
+	d, err := e.st.GetDealByDedupeKey(context.Background(), store.DedupeKey("deals@humblebundle.com", "Humble Tech Book Bundle: Python by O'Reilly"))
+	if err != nil {
+		t.Fatalf("GetDealByDedupeKey: %v", err)
+	}
+	if d.Price != "$5–$25" || d.EndsAt != "2026-08-10" {
+		t.Errorf("deal = %+v, want the page's price and deadline", d)
+	}
+}
+
+func TestIngestImplausibleHumblePageDateKeepsEmailDeadline(t *testing.T) {
+	// The page claims the bundle ended before the email about it was sent. The
+	// email's own deadline is the better of the two.
+	e := setup(t)
+	e.ex.set([]extract.Deal{{
+		Source: "Humble", Title: "Python Books", URL: "https://www.humblebundle.com/books/python-books", EndsAt: "2026-07-30",
+	}}, nil)
+	e.h.Resolver = &fakeResolver{page: []byte(strings.Replace(humbleBundlePage, "2026-08-10", "2026-07-19", 1))}
+
+	if rec := e.post(t, "/api/ingest", token, rawEmail("<hb5@x>", "Deals", "body")); rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body %s", rec.Code, rec.Body)
+	}
+	d, err := e.st.GetDealByDedupeKey(context.Background(), store.DedupeKey("deals@humblebundle.com", "Humble Tech Book Bundle: Python by O'Reilly"))
+	if err != nil {
+		t.Fatalf("GetDealByDedupeKey: %v", err)
+	}
+	if d.EndsAt != "2026-07-30" {
+		t.Errorf("ends_at = %q, want the email's 2026-07-30 kept", d.EndsAt)
+	}
+}
+
+func TestIngestHumbleBundleTitleFollowsPage(t *testing.T) {
+	// First sighting: the page could not be read, so a guessed title is stored.
+	// The second reads the page. The third cannot, and must not undo it.
+	e := setup(t)
+	fr := &fakeResolver{}
+	e.h.Resolver = fr
+	const page = "https://www.humblebundle.com/books/python-books"
+	for i, step := range []struct{ guess, page string }{
+		{"Python guess", ""},
+		{"Python guess", humbleBundlePage},
+		{"Another guess", ""},
+	} {
+		fr.page = []byte(step.page)
+		e.ex.set([]extract.Deal{{Source: "Humble", Title: step.guess, URL: page}}, nil)
+		if rec := e.post(t, "/api/ingest", token, rawEmail(fmt.Sprintf("<hb6-%d@x>", i), "Deals", "body")); rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, body %s", rec.Code, rec.Body)
+		}
+	}
+	d, err := e.st.GetDealByDedupeKey(context.Background(), store.DedupeKey("deals@humblebundle.com", "Python guess"))
+	if err != nil {
+		t.Fatalf("GetDealByDedupeKey: %v", err)
+	}
+	if d.SeenCount != 3 || d.Title != "Humble Tech Book Bundle: Python by O'Reilly" {
+		t.Errorf("deal = %+v, want one row seen three times under the page's title", d)
+	}
+}
+
+func TestIngestHumbleBundlesSharingTitleStaySeparate(t *testing.T) {
+	// Bundles whose pages carry the same title are separate deals, even when
+	// their addresses differ only in punctuation. A later one must not overwrite
+	// an earlier one, nor count as already announced.
+	e := setup(t)
+	e.st.Now = func() time.Time { return time.Date(2026, 7, 20, 12, 0, 0, 0, time.UTC) }
+	e.h.Resolver = &fakeResolver{page: []byte(humbleBundlePage)}
+	pages := []string{
+		"https://www.humblebundle.com/books/python-2025",
+		"https://www.humblebundle.com/books/python-2026",
+		"https://www.humblebundle.com/books/python2026",
+	}
+	for i, page := range []string{pages[0], pages[1], pages[1], pages[2], pages[2], pages[2]} {
+		e.ex.set([]extract.Deal{{Source: "Humble", Title: "Python", URL: page}}, nil)
+		if rec := e.post(t, "/api/ingest", token, rawEmail(fmt.Sprintf("<hb7-%d@x>", i), "Deals", "body")); rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, body %s", rec.Code, rec.Body)
+		}
+	}
+	ctx := context.Background()
+	for i, page := range pages {
+		key, err := e.st.DedupeKeyByURL(ctx, "deals@humblebundle.com", page)
+		if err != nil || key == "" {
+			t.Fatalf("DedupeKeyByURL(%s) = %q, %v; want a row", page, key, err)
+		}
+		d, err := e.st.GetDealByDedupeKey(ctx, key)
+		if err != nil {
+			t.Fatalf("GetDealByDedupeKey: %v", err)
+		}
+		if d.SeenCount != i+1 {
+			t.Errorf("%s: seen %d times, want %d", page, d.SeenCount, i+1)
+		}
+	}
+	// The first posted; the others wait for the next digest.
+	if left, _ := e.st.UnpostedDeals(ctx, 0); len(left) != 2 || left[0].URL != pages[1] || left[1].URL != pages[2] {
+		t.Errorf("queued = %+v, want the second and third bundles", left)
+	}
+}
+
+func TestIngestBundleDataFromOtherSiteIgnored(t *testing.T) {
+	// A page elsewhere that imitates Humble's data must not rename the deal.
+	e := setup(t)
+	e.ex.set([]extract.Deal{{Source: "S", Title: "Real Title", URL: "https://evil.example/books/python-books"}}, nil)
+	e.h.Resolver = &fakeResolver{page: []byte(humbleBundlePage)}
+
+	if rec := e.post(t, "/api/ingest", token, rawEmail("<hb3@x>", "Deals", "body")); rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body %s", rec.Code, rec.Body)
+	}
+	d, err := e.st.GetDealByDedupeKey(context.Background(), store.DedupeKey("deals@humblebundle.com", "Real Title"))
+	if err != nil {
+		t.Fatalf("GetDealByDedupeKey: %v", err)
+	}
+	if d.Title != "Real Title" || d.Price != "" || d.EndsAt != "" {
+		t.Errorf("deal = %+v, want the extracted values untouched", d)
+	}
+}
+
+func TestIngestHumbleBundleMatchedByURL(t *testing.T) {
+	// The same bundle under two titles is one deal, because both link to the
+	// same page. Here no page could be fetched, so the titles never converge.
+	e := setup(t)
+	e.h.Resolver = &fakeResolver{}
+	for i, d := range []extract.Deal{
+		{Source: "Humble", Title: "Solo Developer Manning Books", URL: "https://www.humblebundle.com/books/solo-developer?hmb_source=a"},
+		{Source: "Humble", Title: "Solo Developer by Manning Book Bundle", URL: "https://humblebundle.com/books/solo-developer/"},
+	} {
+		e.ex.set([]extract.Deal{d}, nil)
+		if rec := e.post(t, "/api/ingest", token, rawEmail(fmt.Sprintf("<hb2-%d@x>", i), "Deals", "body")); rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, body %s", rec.Code, rec.Body)
+		}
+	}
+	ctx := context.Background()
+	first, err := e.st.GetDealByDedupeKey(ctx, store.DedupeKey("deals@humblebundle.com", "Solo Developer Manning Books"))
+	if err != nil {
+		t.Fatalf("GetDealByDedupeKey: %v", err)
+	}
+	if first.SeenCount != 2 || first.URL != "https://www.humblebundle.com/books/solo-developer" {
+		t.Errorf("deal = %+v, want one row seen twice under the canonical URL", first)
+	}
+	if left, _ := e.st.UnpostedDeals(ctx, 0); len(left) != 0 {
+		t.Errorf("%d deals queued, want 0 (already announced)", len(left))
+	}
+}
+
 func TestIngestEmailEndsAtNotOverwritten(t *testing.T) {
 	// With both the deadline and the price stated by the email, there is
 	// nothing to mine: the page is not even fetched, and the stated deadline
