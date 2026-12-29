@@ -560,13 +560,18 @@ func TestIngestHumbleBundleTitleFollowsPage(t *testing.T) {
 }
 
 func TestIngestHumbleBundlesSharingTitleStaySeparate(t *testing.T) {
-	// Two bundles whose pages carry the same title are two deals. The second
-	// must not overwrite the first, nor count as already announced.
+	// Bundles whose pages carry the same title are separate deals, even when
+	// their addresses differ only in punctuation. A later one must not overwrite
+	// an earlier one, nor count as already announced.
 	e := setup(t)
 	e.st.Now = func() time.Time { return time.Date(2026, 7, 20, 12, 0, 0, 0, time.UTC) }
 	e.h.Resolver = &fakeResolver{page: []byte(humbleBundlePage)}
-	pages := []string{"https://www.humblebundle.com/books/python-2025", "https://www.humblebundle.com/books/python-2026"}
-	for i, page := range []string{pages[0], pages[1], pages[1]} {
+	pages := []string{
+		"https://www.humblebundle.com/books/python-2025",
+		"https://www.humblebundle.com/books/python-2026",
+		"https://www.humblebundle.com/books/python2026",
+	}
+	for i, page := range []string{pages[0], pages[1], pages[1], pages[2], pages[2], pages[2]} {
 		e.ex.set([]extract.Deal{{Source: "Humble", Title: "Python", URL: page}}, nil)
 		if rec := e.post(t, "/api/ingest", token, rawEmail(fmt.Sprintf("<hb7-%d@x>", i), "Deals", "body")); rec.Code != http.StatusOK {
 			t.Fatalf("status = %d, body %s", rec.Code, rec.Body)
@@ -586,9 +591,9 @@ func TestIngestHumbleBundlesSharingTitleStaySeparate(t *testing.T) {
 			t.Errorf("%s: seen %d times, want %d", page, d.SeenCount, i+1)
 		}
 	}
-	// The first posted; the second waits for the next digest.
-	if left, _ := e.st.UnpostedDeals(ctx, 0); len(left) != 1 || left[0].URL != pages[1] {
-		t.Errorf("queued = %+v, want just the second bundle", left)
+	// The first posted; the others wait for the next digest.
+	if left, _ := e.st.UnpostedDeals(ctx, 0); len(left) != 2 || left[0].URL != pages[1] || left[1].URL != pages[2] {
+		t.Errorf("queued = %+v, want the second and third bundles", left)
 	}
 }
 

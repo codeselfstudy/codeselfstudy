@@ -380,7 +380,9 @@ func (h *Handlers) humbleKey(ctx context.Context, from, title, canonical string)
 		return "", err
 	}
 	if other, ok := expiry.HumbleBundleURL(taken.URL); ok && other != canonical {
-		return store.DedupeKey(from, canonical), nil
+		// The address is appended as is: DedupeKey drops punctuation, which
+		// would give /books/a-b and /books/ab the same key.
+		return store.DedupeKey(from, "") + canonical, nil
 	}
 	return key, nil
 }
