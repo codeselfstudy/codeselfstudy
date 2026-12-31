@@ -222,9 +222,11 @@ func (s *Store) UpsertDeal(ctx context.Context, d Deal, repostCutoff time.Time) 
 
 // ClaimDigest atomically reserves the digest slot. It succeeds (ok=true, with the
 // new digest id) only when no digest was posted within interval and no live claim
-// exists within staleWindow. When force is true the interval check is skipped
-// (manual /admin/digest trigger) but the stale-claim check is kept, so it remains
-// race-safe. Ownership is decided by the database, not the caller: the single
+// exists within staleWindow. A cycle that consumed its deals without sending
+// anything (no payload, see MarkDigestPosted) does not count as posted here, so a
+// repeated offer cannot hold back a new one that arrives after it. When force is
+// true the interval check is skipped (manual /admin/digest trigger) but the
+// stale-claim check is kept, so it remains race-safe. Ownership is decided by the database, not the caller: the single
 // INSERT…WHERE NOT EXISTS is atomic on SQLite (serialized via SetMaxOpenConns(1))
 // and on Turso (server-side write serialization), so at most one caller inserts.
 //
@@ -250,7 +252,7 @@ func (s *Store) ClaimDigest(ctx context.Context, interval, staleWindow time.Dura
 			 SELECT ?, 'claimed'
 			 WHERE NOT EXISTS (
 			   SELECT 1 FROM digests
-			   WHERE (status = 'posted'  AND posted_at  > ?)
+			   WHERE (status = 'posted'  AND posted_at  > ? AND payload IS NOT NULL)
 			      OR (status = 'claimed' AND claimed_at > ?))`,
 			claimedAt, intervalCutoff, staleCutoff)
 	}

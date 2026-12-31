@@ -42,15 +42,18 @@ If the email has no software deals (receipts, shipping notices, account or secur
 Respond only with the JSON array described by the schema.`
 
 const condenseSystemInstruction = `You condense a list of software deals into the essential offers for a Slack digest, grouped by vendor.
-The QUEUED list holds the deals to condense, one per line: id | source | title | price | ends | description. The ANNOUNCED list holds offers already posted recently.
+The QUEUED list holds the deals to condense, one per line: id | source | title | price | ends | description. The ANNOUNCED list holds the offers already posted, newest first, in the same format.
 Omit any QUEUED entry that is out of scope under these rules:
 ` + scopeRules + `
 Merge queued entries that describe the same underlying offer into a single bullet — vendors restate one promotion under many wordings.
-Omit a product whose only offer is a broader promotion's discount applied to it (a book at 50% off during a 50%-off-everything sale); keep products with a genuinely distinct offer, such as a free item, a deeper discount, or a price the promotion does not explain.
-Omit any offer equivalent to one in the ANNOUNCED list.
+Omit a product whose only offer is the discount of a broader promotion in QUEUED applied to it (a book at 50% off during a 50%-off-everything sale); keep products with a genuinely distinct offer, such as a free item, a deeper discount, or a price the promotion does not explain.
+Vendors run the same promotion again and again under new names, and readers do not want to see it twice. Compare each bullet with the ANNOUNCED offers of the same vendor, and set repeats to the id of the one that already covers it, or to null when none does. Return a repeated offer with repeats set rather than leaving it out; it is dropped before posting.
+Judge by what is discounted and by how much. A new sale name, holiday, wording, or end date does not make an offer new, and neither does the earlier sale having ended: "Farewell 2026! Storewide Sale" with 50% off books and $10 videos repeats "Christmas Sale" with 50% off books and $10 videos.
+A sale on many products covers the same products, or a selection of them, at the same or a smaller discount: 50% off everything covers 50% off Python titles. A bigger discount, a lower price, or products the earlier sale left out are new. When only part of an offer is new, state just that part and set repeats to null.
+One named product, such as a single book, course or bundle, repeats only an announced offer for that same product.
 Each bullet cites the id of one QUEUED deal that best represents the offer, and states the offer as a short phrase with the price folded in, e.g. "50% off all books", "liveVideos / liveProjects $10 each", "Free webinar: The Rust Journey". For a bundle, name its subject, e.g. "Python books by O'Reilly, $5–$25". Leave end dates out of the text; they are added to each bullet automatically.
-Copy prices and facts only from the lists; never invent or embellish. Cite only ids from the QUEUED list.
-Group bullets by the deals' source. Return an empty array when nothing new remains to announce.
+Copy prices and facts only from the lists; never invent or embellish. Cite only ids from the QUEUED list in deal_id, and only ids from the ANNOUNCED list in repeats.
+Group bullets by the deals' source. Return an empty array when every QUEUED entry was omitted.
 Respond only with the JSON array described by the schema.`
 
 const enrichSystemInstruction = `You read the text of one deal's landing page and report two facts about the current offer: when it ends and what it costs.
@@ -59,6 +62,10 @@ Report an end date only when the page states one for the current offer (a sale e
 Report a price only when the page states one for the current offer; keep it short and free-form, e.g. "$25" or "pay what you want".
 Copy values only from the page's own text; never invent, infer, or embellish them. Set a field null when the page does not state it.
 Respond only with the JSON object described by the schema.`
+
+// endsAtDescription asks for the bare day, which is all the digest shows. A time
+// or a conversion to UTC can also move "midnight PT" onto the wrong day.
+const endsAtDescription = "the end date as stated, as YYYY-MM-DD with no time and no time zone conversion; a missing year resolves against the Date line, never before it"
 
 // defaultRetryDelays is the backoff schedule between attempts (jitter is added).
 // With the default MaxAttempts=3 only the first two are used; the third is
@@ -116,7 +123,7 @@ func dealGenConfig() *genai.GenerateContentConfig {
 					"title":       {Type: genai.TypeString},
 					"link":        {Type: genai.TypeInteger, Nullable: genai.Ptr(true), Description: "number of the [link N] placeholder printed next to the offer"},
 					"price":       {Type: genai.TypeString, Nullable: genai.Ptr(true), Description: `free-form, e.g. "$25 (96% off)", "pay what you want"`},
-					"ends_at":     {Type: genai.TypeString, Nullable: genai.Ptr(true), Description: "ISO 8601 date if stated; a missing year resolves against the Date line, never before it"},
+					"ends_at":     {Type: genai.TypeString, Nullable: genai.Ptr(true), Description: endsAtDescription},
 					"description": {Type: genai.TypeString, Nullable: genai.Ptr(true), Description: "one short sentence"},
 				},
 				Required: []string{"source", "title"},
@@ -142,8 +149,12 @@ func condenseGenConfig() *genai.GenerateContentConfig {
 						Properties: map[string]*genai.Schema{
 							"deal_id": {Type: genai.TypeInteger, Description: "id of the QUEUED deal this bullet represents"},
 							"text":    {Type: genai.TypeString, Description: `short offer phrase with the price folded in, e.g. "50% off all books"`},
+							"repeats": {Type: genai.TypeInteger, Nullable: genai.Ptr(true), Description: "id of the ANNOUNCED offer that already covers this one; null when the offer is new"},
 						},
-						Required: []string{"deal_id", "text"},
+						// Stating the offer first gives the model its own summary to
+						// compare. Requiring repeats makes it decide every time.
+						PropertyOrdering: []string{"deal_id", "text", "repeats"},
+						Required:         []string{"deal_id", "text", "repeats"},
 					}},
 				},
 				Required: []string{"source", "bullets"},
@@ -160,7 +171,7 @@ func enrichGenConfig() *genai.GenerateContentConfig {
 		ResponseSchema: &genai.Schema{
 			Type: genai.TypeObject,
 			Properties: map[string]*genai.Schema{
-				"ends_at": {Type: genai.TypeString, Nullable: genai.Ptr(true), Description: "ISO 8601 date if stated; a missing year resolves against the Date line, never before it"},
+				"ends_at": {Type: genai.TypeString, Nullable: genai.Ptr(true), Description: endsAtDescription},
 				"price":   {Type: genai.TypeString, Nullable: genai.Ptr(true), Description: `free-form, e.g. "$25", "pay what you want"`},
 			},
 		},
@@ -234,8 +245,9 @@ func parseCondensed(text string) ([]digest.CondensedGroup, error) {
 	var wire []struct {
 		Source  string `json:"source"`
 		Bullets []struct {
-			DealID int64  `json:"deal_id"`
-			Text   string `json:"text"`
+			DealID  int64  `json:"deal_id"`
+			Text    string `json:"text"`
+			Repeats int64  `json:"repeats"`
 		} `json:"bullets"`
 	}
 	if err := json.Unmarshal([]byte(text), &wire); err != nil {
@@ -245,7 +257,7 @@ func parseCondensed(text string) ([]digest.CondensedGroup, error) {
 	for _, w := range wire {
 		g := digest.CondensedGroup{Source: w.Source}
 		for _, b := range w.Bullets {
-			g.Bullets = append(g.Bullets, digest.Bullet{DealID: b.DealID, Text: b.Text})
+			g.Bullets = append(g.Bullets, digest.Bullet{DealID: b.DealID, Text: b.Text, Repeats: b.Repeats})
 		}
 		groups = append(groups, g)
 	}

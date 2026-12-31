@@ -406,7 +406,7 @@ func TestSystemInstructionCollapsesPromotions(t *testing.T) {
 // verified by TestCondenseLive.
 func TestCondenseSystemInstruction(t *testing.T) {
 	lower := strings.ToLower(condenseSystemInstruction)
-	for _, want := range []string{"queued", "announced", "merge", "cite only ids", "never invent"} {
+	for _, want := range []string{"queued", "announced", "merge", "cite only ids", "never invent", "set repeats to", "new sale name"} {
 		if !strings.Contains(lower, want) {
 			t.Errorf("condenseSystemInstruction missing %q", want)
 		}
@@ -429,7 +429,7 @@ func TestBuildCondensePrompt(t *testing.T) {
 
 func TestCondenseParsesResponse(t *testing.T) {
 	g := newTestGemini(t, func(w http.ResponseWriter, r *http.Request) {
-		w.Write(geminiEnvelope(`[{"source":"Manning","bullets":[{"deal_id":7,"text":"50% off all books"},{"deal_id":9,"text":"Free webinar: The Rust Journey"}]}]`))
+		w.Write(geminiEnvelope(`[{"source":"Manning","bullets":[{"deal_id":7,"text":"50% off all books"},{"deal_id":9,"text":"Free webinar: The Rust Journey","repeats":null},{"deal_id":11,"text":"$10 liveProjects","repeats":3}]}]`))
 	})
 	groups, err := g.Condense(ctx, []store.Deal{{ID: 7}, {ID: 9}}, nil)
 	if err != nil {
@@ -440,6 +440,7 @@ func TestCondenseParsesResponse(t *testing.T) {
 		Bullets: []digest.Bullet{
 			{DealID: 7, Text: "50% off all books"},
 			{DealID: 9, Text: "Free webinar: The Rust Journey"},
+			{DealID: 11, Text: "$10 liveProjects", Repeats: 3},
 		},
 	}}
 	if !reflect.DeepEqual(groups, want) {
@@ -567,5 +568,54 @@ func TestCondenseLive(t *testing.T) {
 	}
 	if !sawWebinar {
 		t.Errorf("expected a bullet for the free Rust webinar")
+	}
+}
+
+// TestCondenseLiveSkipsRenamedSale hits the real Gemini API; run with
+// GEMINI_LIVE_TEST=1 and a key. The first case is the digest of 2026-12-31, which
+// announced Manning's running storewide sale once more under a new name. It must
+// be marked as a repeat, while a deeper sale and a book that was never announced
+// must not be.
+func TestCondenseLiveSkipsRenamedSale(t *testing.T) {
+	if os.Getenv("GEMINI_LIVE_TEST") != "1" {
+		t.Skip("set GEMINI_LIVE_TEST=1 and GEMINI_API_KEY to run")
+	}
+	g, err := NewGemini(ctx, os.Getenv("GEMINI_API_KEY"), "gemini-3.5-flash-lite", "")
+	if err != nil {
+		t.Fatalf("NewGemini: %v", err)
+	}
+
+	src := "Manning Publications"
+	recent := []store.Deal{
+		{ID: 482, Source: src, Title: "Grokking Relational Database Design", Price: "$27.49", EndsAt: "2027-01-07"},
+		{ID: 478, Source: src, Title: "Countdown to 2027 Mega Sale", EndsAt: "2026-12-28", Description: "Top 20 eBooks, print books, and MEAPs are half off, while liveProjects and liveVideos are $10 each."},
+		{ID: 474, Source: src, Title: "Manning December New Releases & Subscriptions Sale", Price: "50% off (Subscriptions $199.99)", EndsAt: "2026-12-27"},
+		{ID: 469, Source: src, Title: "Manning Christmas Sale", Price: "50% off books, $10 liveProjects/liveVideos", EndsAt: "2026-12-25"},
+	}
+	for _, tc := range []struct {
+		name   string
+		queued store.Deal
+		isNew  bool
+	}{
+		{"renamed sale", store.Deal{ID: 488, Source: src, Title: "Farewell 2026! Storewide Sale", Price: "50% off books, $10 projects/videos, $199.99 subscriptions", EndsAt: "2027-01-01", Description: "Half off all books, eBooks, MEAPs, and liveAudio audiobooks, plus $10 liveProjects and liveVideos, and $199.99 annual Pro subscriptions."}, false},
+		{"deeper sale", store.Deal{ID: 489, Source: src, Title: "New Year Flash Sale", Price: "75% off all books", EndsAt: "2027-01-02"}, true},
+		{"unannounced book", store.Deal{ID: 490, Source: src, Title: "Go in Practice, Second Edition", Price: "$27.49 (eBook, 50% off)", EndsAt: "2027-01-07"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			groups, err := g.Condense(ctx, []store.Deal{tc.queued}, recent)
+			if err != nil {
+				t.Fatalf("Condense: %v", err)
+			}
+			t.Logf("got %+v", groups)
+			isNew := false
+			for _, g := range groups {
+				for _, b := range g.Bullets {
+					isNew = isNew || b.Repeats == 0
+				}
+			}
+			if isNew != tc.isNew {
+				t.Errorf("reported as new = %v, want %v", isNew, tc.isNew)
+			}
+		})
 	}
 }

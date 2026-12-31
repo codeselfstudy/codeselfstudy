@@ -159,6 +159,15 @@ func TestDealTextDeadlineGuard(t *testing.T) {
 	}
 }
 
+func TestEndsTextShowsBareDay(t *testing.T) {
+	// Rows stored before ingest trimmed deadlines still carry a time.
+	for _, endsAt := range []string{"2027-01-01", "2027-01-01T00:00:00", "2027-01-01T23:59:59-08:00"} {
+		if got := endsText(store.Deal{EndsAt: endsAt}, testNow); got != "ends 2027-01-01" {
+			t.Errorf("endsText(%q) = %q, want %q", endsAt, got, "ends 2027-01-01")
+		}
+	}
+}
+
 func TestDealTextEscapesURLDelimiters(t *testing.T) {
 	// Any |, <, > that survives param-stripping (e.g. in the path) must not break
 	// Slack's <url|text> syntax.

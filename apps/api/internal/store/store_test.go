@@ -360,7 +360,7 @@ func TestClaimDigestIntervalSuppressionAndForce(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("claim: ok=%v err=%v", ok, err)
 	}
-	if err := s.MarkDigestPosted(ctx, id, nil, nil); err != nil {
+	if err := s.MarkDigestPosted(ctx, id, nil, []byte(`{"blocks":[]}`)); err != nil {
 		t.Fatalf("MarkDigestPosted: %v", err)
 	}
 
@@ -376,6 +376,24 @@ func TestClaimDigestIntervalSuppressionAndForce(t *testing.T) {
 	// force still respects a live claim (the one we just forced).
 	if _, ok, _ := s.ClaimDigest(ctx, testInterval, testStale, true); ok {
 		t.Fatal("force claim should still respect a live claim")
+	}
+}
+
+func TestClaimDigestIgnoresCyclesThatSentNothing(t *testing.T) {
+	// A cycle whose deals were all repeats is booked without a payload. Nothing
+	// reached Slack, so it must not hold back the next digest.
+	s := newStore(t)
+	set := fixedClock(s, time.Date(2026, 7, 20, 12, 0, 0, 0, time.UTC))
+	id, ok, err := s.ClaimDigest(ctx, testInterval, testStale, false)
+	if err != nil || !ok {
+		t.Fatalf("ClaimDigest: ok=%v err=%v", ok, err)
+	}
+	if err := s.MarkDigestPosted(ctx, id, nil, nil); err != nil {
+		t.Fatalf("MarkDigestPosted: %v", err)
+	}
+	set(time.Date(2026, 7, 20, 13, 0, 0, 0, time.UTC))
+	if _, ok, err := s.ClaimDigest(ctx, testInterval, testStale, false); err != nil || !ok {
+		t.Errorf("claim an hour after a cycle that sent nothing: ok=%v err=%v, want ok", ok, err)
 	}
 }
 

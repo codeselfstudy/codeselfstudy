@@ -200,6 +200,11 @@ func (h *Handlers) Ingest(c *echo.Context) error {
 	titleFromPage := make([]bool, len(deals))
 	for i := range deals {
 		d := &deals[i]
+		// The model sometimes adds a time to the deadline. Store the bare day,
+		// as for page deadlines; free text ("while supplies last") stays as is.
+		if day := expiry.Normalize(d.EndsAt); day != "" {
+			d.EndsAt = day
+		}
 		if d.EndsAt != "" && !expiry.OnOrAfter(d.EndsAt, ref) {
 			c.Logger().Warn("dropping implausible deal deadline", "ends_at", d.EndsAt, "email_date", ref.Format("2006-01-02"))
 			d.EndsAt = ""
@@ -347,7 +352,7 @@ func (h *Handlers) Ingest(c *echo.Context) error {
 
 	// The email is safely ingested; a digest failure must not fail the request
 	// (the deals are queued and a later ingest retries).
-	posted, derr := digest.Run(ctx, h.store, h.poster, h.cfg.DigestInterval, store.DefaultStaleWindow, force, h.Condenser)
+	posted, derr := digest.Run(ctx, h.store, h.poster, h.cfg.DigestInterval, store.DefaultStaleWindow, h.cfg.RepostAfter, force, h.Condenser)
 	if derr != nil {
 		c.Logger().Error("digest run", "err", derr)
 	}
@@ -421,7 +426,7 @@ func (h *Handlers) enrichFromPage(ctx context.Context, c *echo.Context, d *extra
 
 // AdminDigest forces a digest post (skips the interval check, still race-safe).
 func (h *Handlers) AdminDigest(c *echo.Context) error {
-	posted, err := digest.Run(c.Request().Context(), h.store, h.poster, h.cfg.DigestInterval, store.DefaultStaleWindow, true, h.Condenser)
+	posted, err := digest.Run(c.Request().Context(), h.store, h.poster, h.cfg.DigestInterval, store.DefaultStaleWindow, h.cfg.RepostAfter, true, h.Condenser)
 	if err != nil {
 		// Do not echo err: it can contain the Slack webhook URL (a secret).
 		c.Logger().Error("admin digest", "err", err)

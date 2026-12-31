@@ -20,8 +20,9 @@ import (
 var ctx = context.Background()
 
 const (
-	interval = 24 * time.Hour
-	stale    = store.DefaultStaleWindow
+	interval    = 24 * time.Hour
+	stale       = store.DefaultStaleWindow
+	repostAfter = 45 * 24 * time.Hour
 )
 
 func newStore(t *testing.T) *store.Store {
@@ -90,7 +91,7 @@ func TestRunHappyPath(t *testing.T) {
 	addDeals(t, s, id, 2)
 	fp := &fakePoster{}
 
-	posted, err := Run(ctx, s, fp, interval, stale, false, nil)
+	posted, err := Run(ctx, s, fp, interval, stale, repostAfter, false, nil)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -111,7 +112,7 @@ func TestRunPostFailureKeepsDealsQueued(t *testing.T) {
 	addDeals(t, s, id, 2)
 	fp := &fakePoster{err: errors.New("slack down")}
 
-	posted, err := Run(ctx, s, fp, interval, stale, false, nil)
+	posted, err := Run(ctx, s, fp, interval, stale, repostAfter, false, nil)
 	if err == nil {
 		t.Fatal("expected error on post failure")
 	}
@@ -123,7 +124,7 @@ func TestRunPostFailureKeepsDealsQueued(t *testing.T) {
 	}
 	// A failed digest must not suppress the next attempt.
 	fp2 := &fakePoster{}
-	posted, err = Run(ctx, s, fp2, interval, stale, false, nil)
+	posted, err = Run(ctx, s, fp2, interval, stale, repostAfter, false, nil)
 	if err != nil || !posted {
 		t.Fatalf("retry after failure: posted=%v err=%v", posted, err)
 	}
@@ -133,7 +134,7 @@ func TestRunEmptyReleasesClaim(t *testing.T) {
 	s := newStore(t)
 	fp := &fakePoster{}
 
-	posted, err := Run(ctx, s, fp, interval, stale, false, nil)
+	posted, err := Run(ctx, s, fp, interval, stale, repostAfter, false, nil)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -155,7 +156,7 @@ func TestRunOverflowMarksOnlyShown(t *testing.T) {
 	addDeals(t, s, id, MaxDealsPerDigest+1)
 	fp := &fakePoster{}
 
-	posted, err := Run(ctx, s, fp, interval, stale, false, nil)
+	posted, err := Run(ctx, s, fp, interval, stale, repostAfter, false, nil)
 	if err != nil || !posted {
 		t.Fatalf("Run: posted=%v err=%v", posted, err)
 	}
@@ -171,7 +172,7 @@ func TestRunSuppressedThenForce(t *testing.T) {
 	addDeals(t, s, id, 2)
 	fp := &fakePoster{}
 
-	if posted, err := Run(ctx, s, fp, interval, stale, false, nil); err != nil || !posted {
+	if posted, err := Run(ctx, s, fp, interval, stale, repostAfter, false, nil); err != nil || !posted {
 		t.Fatalf("first run: posted=%v err=%v", posted, err)
 	}
 
@@ -179,14 +180,14 @@ func TestRunSuppressedThenForce(t *testing.T) {
 	addDeal(t, s, id, "Latecomer")
 
 	// Non-force is suppressed (a digest was posted < interval ago).
-	if posted, _ := Run(ctx, s, fp, interval, stale, false, nil); posted {
+	if posted, _ := Run(ctx, s, fp, interval, stale, repostAfter, false, nil); posted {
 		t.Fatal("expected suppression within interval")
 	}
 	if fp.count() != 1 {
 		t.Fatalf("poster called %d times, want 1", fp.count())
 	}
 	// Force posts the new deal despite the interval.
-	if posted, err := Run(ctx, s, fp, interval, stale, true, nil); err != nil || !posted {
+	if posted, err := Run(ctx, s, fp, interval, stale, repostAfter, true, nil); err != nil || !posted {
 		t.Fatalf("force run: posted=%v err=%v", posted, err)
 	}
 	if fp.count() != 2 {
@@ -230,7 +231,7 @@ func TestRunCondensedDigest(t *testing.T) {
 		},
 	}}}
 
-	posted, err := Run(ctx, s, fp, interval, stale, false, fc)
+	posted, err := Run(ctx, s, fp, interval, stale, repostAfter, false, fc)
 	if err != nil || !posted {
 		t.Fatalf("Run: posted=%v err=%v", posted, err)
 	}
@@ -262,13 +263,13 @@ func TestRunCondenserSeesRecentDeals(t *testing.T) {
 	id := seedEmail(t, s, "<cr@x>")
 	addDeals(t, s, id, 1)
 	fp := &fakePoster{}
-	if posted, err := Run(ctx, s, fp, interval, stale, false, nil); err != nil || !posted {
+	if posted, err := Run(ctx, s, fp, interval, stale, repostAfter, false, nil); err != nil || !posted {
 		t.Fatalf("seed run: posted=%v err=%v", posted, err)
 	}
 
 	addDeal(t, s, id, "Latecomer")
 	fc := &fakeCondenser{} // no groups: everything suppressed
-	posted, err := Run(ctx, s, fp, interval, stale, true, fc)
+	posted, err := Run(ctx, s, fp, interval, stale, repostAfter, true, fc)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -299,7 +300,7 @@ func TestRunCondenserErrorFallsBack(t *testing.T) {
 	fp := &fakePoster{}
 	fc := &fakeCondenser{err: errors.New("model down")}
 
-	posted, err := Run(ctx, s, fp, interval, stale, false, fc)
+	posted, err := Run(ctx, s, fp, interval, stale, repostAfter, false, fc)
 	if !posted {
 		t.Fatal("expected posted=true via fallback")
 	}
@@ -326,7 +327,7 @@ func TestSanitizeGroupsDropsRepeats(t *testing.T) {
 		// Cross-group repeat of the trimmed (id, text) pair: dropped, emptying
 		// the group.
 		{Source: "B", Bullets: []Bullet{{DealID: 2, Text: "Free webinar"}}},
-	}, queued)
+	}, queued, nil)
 	want := []CondensedGroup{{Source: "A", Bullets: []Bullet{
 		{DealID: 1, Text: "50% off all books"},
 		{DealID: 1, Text: "liveProjects $10"},
@@ -334,6 +335,100 @@ func TestSanitizeGroupsDropsRepeats(t *testing.T) {
 	}}}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("sanitizeGroups = %+v, want %+v", got, want)
+	}
+}
+
+func TestSanitizeGroupsDropsAnnounced(t *testing.T) {
+	queued := []store.Deal{{ID: 10}, {ID: 11}, {ID: 12}}
+	recent := []store.Deal{{ID: 1}}
+	got := sanitizeGroups([]CondensedGroup{
+		{Source: "A", Bullets: []Bullet{
+			{DealID: 10, Text: "50% off all books", Repeats: 1},  // already announced: dropped
+			{DealID: 11, Text: "Free webinar"},                   // new: kept
+			{DealID: 12, Text: "liveProjects $10", Repeats: 999}, // no such announcement: kept as new
+		}},
+		{Source: "B", Bullets: []Bullet{{DealID: 10, Text: "Half off books", Repeats: 1}}}, // emptied: group dropped
+	}, queued, recent)
+	want := []CondensedGroup{{Source: "A", Bullets: []Bullet{
+		{DealID: 11, Text: "Free webinar"},
+		{DealID: 12, Text: "liveProjects $10"},
+	}}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("sanitizeGroups = %+v, want %+v", got, want)
+	}
+}
+
+// repeatCondenser marks every queued deal whose price matches an announced
+// deal's as a repeat of it, standing in for the model's judgment.
+type repeatCondenser struct{}
+
+func (repeatCondenser) Condense(_ context.Context, queued, recent []store.Deal) ([]CondensedGroup, error) {
+	g := CondensedGroup{Source: "Manning"}
+	for _, q := range queued {
+		b := Bullet{DealID: q.ID, Text: q.Title}
+		for _, r := range recent {
+			if r.Price == q.Price {
+				b.Repeats = r.ID
+				break
+			}
+		}
+		g.Bullets = append(g.Bullets, b)
+	}
+	return []CondensedGroup{g}, nil
+}
+
+func TestRunRenamedSaleNotRepeated(t *testing.T) {
+	// Manning runs the same storewide sale every week or two under a new name.
+	// Only the first one posts; the later ones are consumed silently, and do not
+	// use up the interval for a new offer that arrives right after.
+	s := newStore(t)
+	t0 := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	now := t0
+	s.Now = func() time.Time { return now }
+	id := seedEmail(t, s, "<rs@x>")
+	add := func(title, price string) {
+		t.Helper()
+		d := store.Deal{EmailID: id, DedupeKey: store.DedupeKey("news@manning.com", title), Source: "Manning", Title: title, Price: price}
+		if err := s.UpsertDeal(ctx, d, now.Add(-repostAfter)); err != nil {
+			t.Fatalf("UpsertDeal: %v", err)
+		}
+	}
+	fp := &fakePoster{}
+	run := func() bool {
+		t.Helper()
+		posted, err := Run(ctx, s, fp, interval, stale, repostAfter, false, repeatCondenser{})
+		if err != nil {
+			t.Fatalf("Run: %v", err)
+		}
+		return posted
+	}
+
+	add("Cyber Monday Sale", "50% off")
+	if !run() {
+		t.Fatal("the first sale should post")
+	}
+	for _, sale := range []struct {
+		title string
+		days  int
+	}{{"Christmas Sale", 14}, {"Farewell 2026! Storewide Sale", 28}, {"Winter Sale", 56}} {
+		now = t0.Add(time.Duration(sale.days) * 24 * time.Hour)
+		add(sale.title, "50% off")
+		if run() {
+			t.Errorf("%s posted again on day %d", sale.title, sale.days)
+		}
+	}
+
+	now = now.Add(time.Hour)
+	add("Go in Practice", "$27.49")
+	if !run() {
+		t.Error("a new offer should post an hour after a cycle that sent nothing")
+	}
+
+	// Gone for longer than the window, the sale is news again.
+	now = now.Add(repostAfter + 24*time.Hour)
+	add("Spring Sale", "50% off")
+	if !run() {
+		t.Error("a sale unseen for longer than the repost window should post")
 	}
 }
 
@@ -350,7 +445,7 @@ func TestRunCondenserUnknownIDDropped(t *testing.T) {
 		Bullets: []Bullet{{DealID: 99999, Text: "invented offer"}, {DealID: 0, Text: "   "}},
 	}}}
 
-	posted, err := Run(ctx, s, fp, interval, stale, false, fc)
+	posted, err := Run(ctx, s, fp, interval, stale, repostAfter, false, fc)
 	if err != nil {
 		t.Fatalf("Run: %v", err)
 	}
@@ -374,7 +469,7 @@ func TestRunConcurrentSingleWinner(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			posted, err := Run(ctx, s, fp, interval, stale, false, nil)
+			posted, err := Run(ctx, s, fp, interval, stale, repostAfter, false, nil)
 			if err != nil {
 				t.Errorf("Run: %v", err)
 			}
@@ -416,7 +511,7 @@ func TestRunDropsExpiredDeals(t *testing.T) {
 
 	fp := &fakePoster{}
 	fc := &fakeCondenser{err: errors.New("model down")} // fall back to the plain format
-	if posted, _ := Run(ctx, s, fp, interval, stale, false, fc); !posted {
+	if posted, _ := Run(ctx, s, fp, interval, stale, repostAfter, false, fc); !posted {
 		t.Fatal("expected posted=true")
 	}
 	if len(fc.queued) != 2 {
@@ -434,7 +529,7 @@ func TestRunDropsExpiredDeals(t *testing.T) {
 	}
 
 	// Only the expired deal is left: nothing posts, and the claim is released.
-	if posted, err := Run(ctx, s, fp, interval, stale, true, nil); err != nil || posted {
+	if posted, err := Run(ctx, s, fp, interval, stale, repostAfter, true, nil); err != nil || posted {
 		t.Fatalf("expired-only run: posted=%v err=%v, want no post", posted, err)
 	}
 	if fp.count() != 1 {
@@ -443,7 +538,7 @@ func TestRunDropsExpiredDeals(t *testing.T) {
 
 	// The vendor extends it, and it is announced after all.
 	addDealEnding(t, s, id, "Over", "2027-01-02")
-	if posted, err := Run(ctx, s, fp, interval, stale, true, nil); err != nil || !posted {
+	if posted, err := Run(ctx, s, fp, interval, stale, repostAfter, true, nil); err != nil || !posted {
 		t.Fatalf("extended run: posted=%v err=%v, want a post", posted, err)
 	}
 }
@@ -472,7 +567,7 @@ func TestRunDeadlinePassingMidRunStillShown(t *testing.T) {
 		onCondense:    func() { now = now.Add(5 * time.Second) },
 	}
 	fp := &fakePoster{}
-	if posted, err := Run(ctx, s, fp, interval, stale, false, fc); err != nil || !posted {
+	if posted, err := Run(ctx, s, fp, interval, stale, repostAfter, false, fc); err != nil || !posted {
 		t.Fatalf("Run: posted=%v err=%v", posted, err)
 	}
 	if got := string(fp.payloads[0]); !strings.Contains(got, "ends 2026-12-28") {
@@ -497,7 +592,7 @@ func TestRunCondensedShowsDeadlines(t *testing.T) {
 		{DealID: byTitle["Undated"], Text: "Free webinar"},
 	}}}}
 
-	if posted, err := Run(ctx, s, fp, interval, stale, false, fc); err != nil || !posted {
+	if posted, err := Run(ctx, s, fp, interval, stale, repostAfter, false, fc); err != nil || !posted {
 		t.Fatalf("Run: posted=%v err=%v", posted, err)
 	}
 	var msg struct {
