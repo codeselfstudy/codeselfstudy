@@ -642,6 +642,33 @@ func TestIngestHumbleBundleMatchedByURL(t *testing.T) {
 	}
 }
 
+func TestIngestStoresDeadlineAsBareDay(t *testing.T) {
+	// The model sometimes returns a timestamp for a deadline the email states as
+	// a day; the digest shows the stored value, so only the day is kept.
+	for _, tc := range []struct{ extracted, want string }{
+		{"2027-01-01T00:00:00", "2027-01-01"},
+		{"2027-01-01T23:59:59-08:00", "2027-01-01"},
+		{"2027-01-01", "2027-01-01"},
+		{"while supplies last", "while supplies last"},
+	} {
+		t.Run(tc.extracted, func(t *testing.T) {
+			e := setup(t)
+			e.ex.set([]extract.Deal{{Source: "Manning", Title: "Farewell Sale", Price: "50% off", EndsAt: tc.extracted}}, nil)
+			rec := e.post(t, "/api/ingest", token, rawEmail("<day@x>", "Deals", "body"))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d, body %s", rec.Code, rec.Body)
+			}
+			d, err := e.st.GetDealByDedupeKey(context.Background(), store.DedupeKey("deals@humblebundle.com", "Farewell Sale"))
+			if err != nil {
+				t.Fatalf("GetDealByDedupeKey: %v", err)
+			}
+			if d.EndsAt != tc.want {
+				t.Errorf("ends_at = %q, want %q", d.EndsAt, tc.want)
+			}
+		})
+	}
+}
+
 func TestIngestEmailEndsAtNotOverwritten(t *testing.T) {
 	// With both the deadline and the price stated by the email, there is
 	// nothing to mine: the page is not even fetched, and the stated deadline

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -271,6 +272,47 @@ func TestRecentlyPostedDeals(t *testing.T) {
 	}
 }
 
+// A sale that keeps coming back under one title is not posted again, so its
+// digest gets old while the sale is still running. It must stay in the list, or
+// the same sale would be announced again as soon as the vendor renames it.
+func TestRecentlyPostedDealsCountsLaterSightings(t *testing.T) {
+	s := newStore(t)
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	set := fixedClock(s, t0)
+	e := mustInsertEmail(t, s, "<rps@x>")
+	day := 24 * time.Hour
+	window := 45 * day
+
+	seedPostedDeal(t, s, set, e.ID, "Running Sale", t0)
+	seedPostedDeal(t, s, set, e.ID, "Finished Sale", t0)
+	seedPostedDeal(t, s, set, e.ID, "New Bundle", t0.Add(20*day))
+
+	seen, err := s.RecentlyPostedDeals(ctx, t0.Add(-day), 0)
+	if err != nil {
+		t.Fatalf("RecentlyPostedDeals: %v", err)
+	}
+	set(t0.Add(28 * day))
+	for _, d := range seen {
+		if d.Title == "Running Sale" {
+			if err := s.UpsertDeal(ctx, d, t0.Add(28*day-window)); err != nil {
+				t.Fatalf("UpsertDeal: %v", err)
+			}
+		}
+	}
+
+	got, err := s.RecentlyPostedDeals(ctx, t0.Add(56*day-window), 0)
+	if err != nil {
+		t.Fatalf("RecentlyPostedDeals: %v", err)
+	}
+	var titles []string
+	for _, d := range got {
+		titles = append(titles, d.Title)
+	}
+	if want := []string{"Running Sale", "New Bundle"}; !slices.Equal(titles, want) {
+		t.Errorf("RecentlyPostedDeals = %q, want %q", titles, want)
+	}
+}
+
 func TestUpsertDealRepostWindow(t *testing.T) {
 	s := newStore(t)
 	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -360,7 +402,7 @@ func TestClaimDigestIntervalSuppressionAndForce(t *testing.T) {
 	if err != nil || !ok {
 		t.Fatalf("claim: ok=%v err=%v", ok, err)
 	}
-	if err := s.MarkDigestPosted(ctx, id, nil, nil); err != nil {
+	if err := s.MarkDigestPosted(ctx, id, nil, []byte(`{"blocks":[]}`)); err != nil {
 		t.Fatalf("MarkDigestPosted: %v", err)
 	}
 
@@ -376,6 +418,24 @@ func TestClaimDigestIntervalSuppressionAndForce(t *testing.T) {
 	// force still respects a live claim (the one we just forced).
 	if _, ok, _ := s.ClaimDigest(ctx, testInterval, testStale, true); ok {
 		t.Fatal("force claim should still respect a live claim")
+	}
+}
+
+func TestClaimDigestIgnoresCyclesThatSentNothing(t *testing.T) {
+	// A cycle whose deals were all repeats is booked without a payload. Nothing
+	// reached Slack, so it must not hold back the next digest.
+	s := newStore(t)
+	set := fixedClock(s, time.Date(2026, 7, 20, 12, 0, 0, 0, time.UTC))
+	id, ok, err := s.ClaimDigest(ctx, testInterval, testStale, false)
+	if err != nil || !ok {
+		t.Fatalf("ClaimDigest: ok=%v err=%v", ok, err)
+	}
+	if err := s.MarkDigestPosted(ctx, id, nil, nil); err != nil {
+		t.Fatalf("MarkDigestPosted: %v", err)
+	}
+	set(time.Date(2026, 7, 20, 13, 0, 0, 0, time.UTC))
+	if _, ok, err := s.ClaimDigest(ctx, testInterval, testStale, false); err != nil || !ok {
+		t.Errorf("claim an hour after a cycle that sent nothing: ok=%v err=%v, want ok", ok, err)
 	}
 }
 

@@ -167,10 +167,14 @@ func dealText(d store.Deal, now time.Time) string {
 }
 
 // endsText renders a deal's deadline as "ends 2026-08-01", or "" when it has
-// none or the deadline has passed.
+// none or the deadline has passed. Rows stored before ingest reduced deadlines
+// to a bare day can still carry a time, which is dropped here.
 func endsText(d store.Deal, now time.Time) string {
 	if d.EndsAt == "" || expiry.Expired(d.EndsAt, now) {
 		return ""
+	}
+	if day := expiry.Normalize(d.EndsAt); day != "" {
+		return "ends " + day
 	}
 	return "ends " + escapeMrkdwn(d.EndsAt)
 }

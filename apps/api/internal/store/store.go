@@ -222,9 +222,11 @@ func (s *Store) UpsertDeal(ctx context.Context, d Deal, repostCutoff time.Time) 
 
 // ClaimDigest atomically reserves the digest slot. It succeeds (ok=true, with the
 // new digest id) only when no digest was posted within interval and no live claim
-// exists within staleWindow. When force is true the interval check is skipped
-// (manual /admin/digest trigger) but the stale-claim check is kept, so it remains
-// race-safe. Ownership is decided by the database, not the caller: the single
+// exists within staleWindow. A cycle that consumed its deals without sending
+// anything (no payload, see MarkDigestPosted) does not count as posted here, so a
+// repeated offer cannot hold back a new one that arrives after it. When force is
+// true the interval check is skipped (manual /admin/digest trigger) but the
+// stale-claim check is kept, so it remains race-safe. Ownership is decided by the database, not the caller: the single
 // INSERT…WHERE NOT EXISTS is atomic on SQLite (serialized via SetMaxOpenConns(1))
 // and on Turso (server-side write serialization), so at most one caller inserts.
 //
@@ -250,7 +252,7 @@ func (s *Store) ClaimDigest(ctx context.Context, interval, staleWindow time.Dura
 			 SELECT ?, 'claimed'
 			 WHERE NOT EXISTS (
 			   SELECT 1 FROM digests
-			   WHERE (status = 'posted'  AND posted_at  > ?)
+			   WHERE (status = 'posted'  AND posted_at  > ? AND payload IS NOT NULL)
 			      OR (status = 'claimed' AND claimed_at > ?))`,
 			claimedAt, intervalCutoff, staleCutoff)
 	}
@@ -301,17 +303,19 @@ func (s *Store) UnpostedDeals(ctx context.Context, limit int) ([]Deal, error) {
 	return deals, rows.Err()
 }
 
-// RecentlyPostedDeals returns deals included in a digest posted after since,
-// newest digest first, capped at limit (limit <= 0 means no cap). The digest
-// condenser feeds these to the model as "already announced" so an ongoing
-// promotion re-extracted from a later email is not re-posted.
+// RecentlyPostedDeals returns deals that were included in a digest and were
+// posted or seen again after since, most recent first, capped at limit
+// (limit <= 0 means no cap). The digest condenser feeds these to the model as
+// "already announced" so an ongoing promotion re-extracted from a later email is
+// not re-posted. A later sighting counts because UpsertDeal does not re-queue a
+// deal that keeps coming back, so its digest can be much older than the sale is.
 func (s *Store) RecentlyPostedDeals(ctx context.Context, since time.Time, limit int) ([]Deal, error) {
 	query := `SELECT d.id, d.email_id, d.dedupe_key, d.source, d.title, d.url, d.price, d.ends_at,
 	                 d.description, d.first_seen_at, d.last_seen_at, d.seen_count, d.posted_in_digest_id
 	          FROM deals d
 	          JOIN digests g ON g.id = d.posted_in_digest_id
-	          WHERE g.posted_at > ?
-	          ORDER BY g.posted_at DESC, d.id`
+	          WHERE MAX(g.posted_at, d.last_seen_at) > ?
+	          ORDER BY MAX(g.posted_at, d.last_seen_at) DESC, d.id`
 	args := []any{formatTime(since.UTC())}
 	if limit > 0 {
 		query += " LIMIT ?"

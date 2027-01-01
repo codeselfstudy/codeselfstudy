@@ -25,15 +25,19 @@ import (
 // failure the digest posts in the plain per-deal format and Run reports the
 // condense error alongside posted=true so the caller can log it. When the
 // condenser finds nothing new to say (every queued offer is equivalent to one
-// already announced), nothing posts to Slack, but the deals are still marked
-// posted so they stop re-queueing — the digest row then records a postless
-// cycle, and Run returns posted=false.
+// announced or seen again within repostAfter), nothing posts to Slack, but the deals are still
+// marked posted so they stop re-queueing — the digest row then records a postless
+// cycle, which does not use up the interval, and Run returns posted=false.
+//
+// A repeated offer counts as announced again each time it is dropped, so a
+// promotion that never pauses for repostAfter is announced once and then stays
+// quiet. That matches how store.UpsertDeal treats a deal under one title.
 //
 // Residual limitation: if the Slack post succeeds but marking the digest posted
 // fails every retry, Run returns (true, err) with the row still "claimed". Once
 // staleWindow elapses a later run can re-post the same deals (a duplicate, never
 // a loss). The retry below shrinks that window to a transient-DB-error edge case.
-func Run(ctx context.Context, s *store.Store, poster WebhookPoster, interval, staleWindow time.Duration, force bool, condenser Condenser) (posted bool, err error) {
+func Run(ctx context.Context, s *store.Store, poster WebhookPoster, interval, staleWindow, repostAfter time.Duration, force bool, condenser Condenser) (posted bool, err error) {
 	digestID, ok, err := s.ClaimDigest(ctx, interval, staleWindow, force)
 	if err != nil {
 		return false, fmt.Errorf("claim digest: %w", err)
@@ -70,7 +74,7 @@ func Run(ctx context.Context, s *store.Store, poster WebhookPoster, interval, st
 	var condenseErr error
 	allSuppressed := false
 	if condenser != nil {
-		groups, cerr := condenseDeals(ctx, s, condenser, shown)
+		groups, cerr := condenseDeals(ctx, s, condenser, shown, repostAfter)
 		switch {
 		case cerr != nil:
 			condenseErr = cerr // post uncondensed; surfaced to the caller for logging
