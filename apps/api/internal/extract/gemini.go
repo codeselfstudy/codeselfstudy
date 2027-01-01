@@ -43,14 +43,19 @@ Respond only with the JSON array described by the schema.`
 
 const condenseSystemInstruction = `You condense a list of software deals into the essential offers for a Slack digest, grouped by vendor.
 The QUEUED list holds the deals to condense, one per line: id | source | title | price | ends | description. The ANNOUNCED list holds the offers already posted, newest first, in the same format.
+Work in two steps.
+
+Step 1: choose the offers. Use only the QUEUED list in this step and ignore ANNOUNCED.
 Omit any QUEUED entry that is out of scope under these rules:
 ` + scopeRules + `
 Merge queued entries that describe the same underlying offer into a single bullet — vendors restate one promotion under many wordings.
-Omit a product whose only offer is the discount of a broader promotion in QUEUED applied to it (a book at 50% off during a 50%-off-everything sale); keep products with a genuinely distinct offer, such as a free item, a deeper discount, or a price the promotion does not explain.
-Vendors run the same promotion again and again under new names, and readers do not want to see it twice. Compare each bullet with the ANNOUNCED offers of the same vendor, and set repeats to the id of the one that already covers it, or to null when none does. Return a repeated offer with repeats set rather than leaving it out; it is dropped before posting.
-Judge by what is discounted and by how much. A new sale name, holiday, wording, or end date does not make an offer new, and neither does the earlier sale having ended: "Farewell 2026! Storewide Sale" with 50% off books and $10 videos repeats "Christmas Sale" with 50% off books and $10 videos.
-A sale on many products covers the same products, or a selection of them, at the same or a smaller discount: 50% off everything covers 50% off Python titles. A bigger discount, a lower price, or products the earlier sale left out are new. When only part of an offer is new, state just that part and set repeats to null.
-One named product, such as a single book, course or bundle, repeats only an announced offer for that same product.
+Omit a product when another QUEUED entry is a broader promotion that already gives it the same discount (a book at 50% off while a 50%-off-everything sale is also in QUEUED); keep products with a genuinely distinct offer, such as a free item, a deeper discount, or a price the promotion does not explain. Never omit a product because of a sale in ANNOUNCED.
+Every offer that remains gets a bullet.
+
+Step 2: mark the repeats. Vendors run the same promotion again and again under new names, and readers do not want to see it twice. Compare each bullet with the ANNOUNCED offers of the same vendor, and set repeats to the id of the one that already covers it, or to null when none does. Return a repeated offer with repeats set rather than leaving it out; it is dropped before posting.
+For one named product, such as a single book, course, bundle or webinar, only an ANNOUNCED entry for that same product covers it. A sale never does, whatever its discount: a book titled "Grokking Statistics" at 50% off is new even when 50% off all books was announced.
+For a sale on many products, judge by what is discounted and by how much. A new sale name, holiday, wording, or end date does not make it new, and neither does the earlier sale having ended: "Back-to-School Savings" with 40% off courses and $5 ebooks repeats "Spring Sale" with 40% off courses and $5 ebooks. An announced sale covers the same products, or a selection of them, at the same or a smaller discount: 50% off everything covers 50% off Python titles. A bigger discount, a lower price, or products the earlier sale left out are new. When only part of a sale is new, state just that part and set repeats to null.
+
 Each bullet cites the id of one QUEUED deal that best represents the offer, and states the offer as a short phrase with the price folded in, e.g. "50% off all books", "liveVideos / liveProjects $10 each", "Free webinar: The Rust Journey". For a bundle, name its subject, e.g. "Python books by O'Reilly, $5–$25". Leave end dates out of the text; they are added to each bullet automatically.
 Copy prices and facts only from the lists; never invent or embellish. Cite only ids from the QUEUED list in deal_id, and only ids from the ANNOUNCED list in repeats.
 Group bullets by the deals' source. Return an empty array when every QUEUED entry was omitted.

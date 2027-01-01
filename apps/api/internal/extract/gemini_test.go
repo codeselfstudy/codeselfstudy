@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -406,7 +408,7 @@ func TestSystemInstructionCollapsesPromotions(t *testing.T) {
 // verified by TestCondenseLive.
 func TestCondenseSystemInstruction(t *testing.T) {
 	lower := strings.ToLower(condenseSystemInstruction)
-	for _, want := range []string{"queued", "announced", "merge", "cite only ids", "never invent", "set repeats to", "new sale name"} {
+	for _, want := range []string{"queued", "announced", "merge", "cite only ids", "never invent", "set repeats to", "new sale name", "never omit a product because of a sale in announced"} {
 		if !strings.Contains(lower, want) {
 			t.Errorf("condenseSystemInstruction missing %q", want)
 		}
@@ -571,12 +573,13 @@ func TestCondenseLive(t *testing.T) {
 	}
 }
 
-// TestCondenseLiveSkipsRenamedSale hits the real Gemini API; run with
-// GEMINI_LIVE_TEST=1 and a key. The first case is the digest of 2026-12-31, which
-// announced Manning's running storewide sale once more under a new name. It must
-// be marked as a repeat, while a deeper sale and a book that was never announced
-// must not be.
-func TestCondenseLiveSkipsRenamedSale(t *testing.T) {
+// TestCondenseLiveRepeats hits the real Gemini API; run with GEMINI_LIVE_TEST=1
+// and a key. The deals are Manning's from December 2026, when the digest kept
+// announcing its running storewide sale under new names. A sale that was already
+// announced must be marked as a repeat, while a deeper one must not. A single
+// book is news unless that book was announced, whatever sales were. Each case
+// runs a few times because the model's answers vary.
+func TestCondenseLiveRepeats(t *testing.T) {
 	if os.Getenv("GEMINI_LIVE_TEST") != "1" {
 		t.Skip("set GEMINI_LIVE_TEST=1 and GEMINI_API_KEY to run")
 	}
@@ -594,28 +597,49 @@ func TestCondenseLiveSkipsRenamedSale(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		name   string
-		queued store.Deal
-		isNew  bool
+		queued []store.Deal
+		want   []int64 // ids reported as new
 	}{
-		{"renamed sale", store.Deal{ID: 488, Source: src, Title: "Farewell 2026! Storewide Sale", Price: "50% off books, $10 projects/videos, $199.99 subscriptions", EndsAt: "2027-01-01", Description: "Half off all books, eBooks, MEAPs, and liveAudio audiobooks, plus $10 liveProjects and liveVideos, and $199.99 annual Pro subscriptions."}, false},
-		{"deeper sale", store.Deal{ID: 489, Source: src, Title: "New Year Flash Sale", Price: "75% off all books", EndsAt: "2027-01-02"}, true},
-		{"unannounced book", store.Deal{ID: 490, Source: src, Title: "Go in Practice, Second Edition", Price: "$27.49 (eBook, 50% off)", EndsAt: "2027-01-07"}, true},
+		{"renamed sale", []store.Deal{
+			{ID: 488, Source: src, Title: "Farewell 2026! Storewide Sale", Price: "50% off books, $10 projects/videos, $199.99 subscriptions", EndsAt: "2027-01-01", Description: "Half off all books, eBooks, MEAPs, and liveAudio audiobooks, plus $10 liveProjects and liveVideos, and $199.99 annual Pro subscriptions."},
+		}, nil},
+		{"selection of an announced sale", []store.Deal{
+			{ID: 446, Source: src, Title: "Save half on select infrastructure titles", Price: "50% off", EndsAt: "2027-01-02", Description: "Save 50% on select infrastructure books and ebooks."},
+		}, nil},
+		{"announced book again", []store.Deal{
+			{ID: 491, Source: src, Title: "Last day: Grokking Relational Database Design", Price: "$27.49 (eBook, 50% off)", EndsAt: "2027-01-07"},
+		}, nil},
+		{"deeper sale", []store.Deal{
+			{ID: 489, Source: src, Title: "New Year Flash Sale", Price: "75% off all books", EndsAt: "2027-01-02"},
+		}, []int64{489}},
+		{"new book", []store.Deal{
+			{ID: 483, Source: src, Title: "Go in Practice, Second Edition", Price: "$27.49 (eBook, 50% off)", EndsAt: "2027-01-07", Description: "Save half on Go in Practice, Second Edition by Nathan Kozyra."},
+		}, []int64{483}},
+		{"new books", []store.Deal{
+			{ID: 481, Source: src, Title: "Natural Language Processing in Action, Second Edition", Price: "$37.49", EndsAt: "2027-01-07"},
+			{ID: 483, Source: src, Title: "Go in Practice, Second Edition", Price: "$27.49 (eBook), $29.99 (print book)", EndsAt: "2027-01-07", Description: "Save half on Go in Practice, Second Edition by Nathan Kozyra."},
+		}, []int64{481, 483}},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			groups, err := g.Condense(ctx, []store.Deal{tc.queued}, recent)
-			if err != nil {
-				t.Fatalf("Condense: %v", err)
-			}
-			t.Logf("got %+v", groups)
-			isNew := false
-			for _, g := range groups {
-				for _, b := range g.Bullets {
-					isNew = isNew || b.Repeats == 0
+		for run := range 3 {
+			t.Run(fmt.Sprintf("%s/%d", tc.name, run+1), func(t *testing.T) {
+				t.Parallel()
+				groups, err := g.Condense(ctx, tc.queued, recent)
+				if err != nil {
+					t.Fatalf("Condense: %v", err)
 				}
-			}
-			if isNew != tc.isNew {
-				t.Errorf("reported as new = %v, want %v", isNew, tc.isNew)
-			}
-		})
+				var got []int64
+				for _, g := range groups {
+					for _, b := range g.Bullets {
+						if b.Repeats == 0 {
+							got = append(got, b.DealID)
+						}
+					}
+				}
+				slices.Sort(got)
+				if !slices.Equal(got, tc.want) {
+					t.Errorf("reported as new = %v, want %v; model said %+v", got, tc.want, groups)
+				}
+			})
+		}
 	}
 }
