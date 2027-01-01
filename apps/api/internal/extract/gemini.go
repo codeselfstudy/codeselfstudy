@@ -60,11 +60,12 @@ Respond only with the JSON array described by the schema.`
 const repeatSystemInstruction = `You check whether software deals that are about to be posted in a Slack digest were already announced there. Vendors run the same promotion again and again under new names, and readers do not want to see it twice.
 The NEW list holds the offers to check, one per line: number | vendor | deal title | offer. The ANNOUNCED list holds the offers already posted, newest first, one per line: id | source | title | price | ends | description.
 Return one entry for every NEW offer, with its number.
-Set product to the name of the one book, course or webinar on offer, without its price or format. Set it to null for anything else, such as a sale on several products, a bundle, or a subscription.
+Set kind to "single" for one named book, course or webinar, to "bundle" for a bundle, to "subscription" for a subscription, and to "sale" for a discount on several products, including one limited to a topic or a selection, such as "select DevOps titles".
+When kind is "single", set product to the name of that book, course or webinar, without its price or format. Otherwise set product to null.
 Set repeats to the id of the ANNOUNCED offer from the same vendor that already covers the NEW offer, or to null when none does.
-When product is set, only an ANNOUNCED entry for that same product covers it, and only if its price was no higher. A sale never does, whatever its discount: a book titled "Grokking Statistics" at 50% off is new even when 50% off all books was announced.
+When kind is "single", only an ANNOUNCED entry for that same product covers it, and only if its price was no higher. A sale never does, whatever its discount: a book titled "Grokking Statistics" at 50% off is new even when 50% off all books was announced.
 A bundle is covered only by an ANNOUNCED entry for the same bundle, even if it is worded differently.
-For a sale on many products, judge by what is discounted and by how much. A new sale name, holiday, wording, or end date does not make it new, and neither does the earlier sale having ended: "Back-to-School Savings" with 40% off courses and $5 ebooks repeats "Spring Sale" with 40% off courses and $5 ebooks. An announced sale covers the same products, or a selection of them, at the same or a smaller discount: 50% off everything covers 50% off Python titles. When several ANNOUNCED entries cover the parts of a sale between them, it is a repeat too; cite the one that covers the most. A bigger discount, a lower price, or products the earlier sales left out are new.
+When kind is "sale" or "subscription", judge by what is discounted and by how much. A new sale name, holiday, wording, or end date does not make it new, and neither does the earlier sale having ended: "Back-to-School Savings" with 40% off courses and $5 ebooks repeats "Spring Sale" with 40% off courses and $5 ebooks. An announced sale covers the same products, or any selection of them, at the same or a smaller discount: 50% off all books covers 50% off select Python titles, whatever topic, author or format the NEW offer is limited to. When several ANNOUNCED entries cover the parts of a sale between them, it is a repeat too; cite the one that covers the most. A bigger discount, a lower price, or products the earlier sales left out are new.
 Cite only ids from the ANNOUNCED list.
 Respond only with the JSON array described by the schema.`
 
@@ -184,13 +185,14 @@ func repeatGenConfig() *genai.GenerateContentConfig {
 				Type: genai.TypeObject,
 				Properties: map[string]*genai.Schema{
 					"number":  {Type: genai.TypeInteger, Description: "number of the NEW offer"},
-					"product": {Type: genai.TypeString, Nullable: genai.Ptr(true), Description: "name of the one book, course or webinar on offer; null for a sale, bundle or subscription"},
+					"kind":    {Type: genai.TypeString, Enum: []string{kindSingle, "sale", "bundle", "subscription"}, Description: "what the NEW offer is"},
+					"product": {Type: genai.TypeString, Nullable: genai.Ptr(true), Description: "name of the one book, course or webinar on offer; null for any other kind"},
 					"repeats": {Type: genai.TypeInteger, Nullable: genai.Ptr(true), Description: "id of the ANNOUNCED offer that already covers this one; null when the offer is new"},
 				},
-				// Naming the product first settles which rule applies. Requiring
+				// Settling the kind first decides which rule applies. Requiring
 				// every field makes the model decide each time.
-				PropertyOrdering: []string{"number", "product", "repeats"},
-				Required:         []string{"number", "product", "repeats"},
+				PropertyOrdering: []string{"number", "kind", "product", "repeats"},
+				Required:         []string{"number", "kind", "product", "repeats"},
 			},
 		},
 	}
@@ -280,7 +282,7 @@ func (g *Gemini) markRepeats(ctx context.Context, groups []digest.CondensedGroup
 		if v.Number < 1 || v.Number > len(bullets) {
 			continue
 		}
-		if v.Product != "" && !productAnnounced(v.Product, recent) {
+		if v.Kind == kindSingle && !productAnnounced(v.Product, recent) {
 			continue
 		}
 		bullets[v.Number-1].Repeats = v.Repeats
@@ -372,10 +374,14 @@ func parseCondensed(text string) ([]digest.CondensedGroup, error) {
 	return groups, nil
 }
 
+// kindSingle is the repeatVerdict.Kind of one named book, course or webinar.
+const kindSingle = "single"
+
 // repeatVerdict is the model's answer for one checked offer. Product and Repeats
 // are empty when the model returned null.
 type repeatVerdict struct {
 	Number  int    `json:"number"`
+	Kind    string `json:"kind"`
 	Product string `json:"product"`
 	Repeats int64  `json:"repeats"`
 }

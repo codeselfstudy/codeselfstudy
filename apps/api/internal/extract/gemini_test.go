@@ -1,6 +1,7 @@
 package extract
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"google.golang.org/genai"
 
 	"github.com/codeselfstudy/codeselfstudy/apps/api/internal/digest"
 	"github.com/codeselfstudy/codeselfstudy/apps/api/internal/mailparse"
@@ -55,6 +58,64 @@ func newTestGemini(t *testing.T, handler http.HandlerFunc) *Gemini {
 	}
 	g.RetryDelays = []time.Duration{time.Millisecond, time.Millisecond}
 	return g
+}
+
+// liveCallInterval keeps the live tests inside the free tier's 15 requests a
+// minute. Live tests must not run in parallel, or the pacing breaks.
+const liveCallInterval = 4500 * time.Millisecond
+
+var lastLiveCall time.Time
+
+// liveTransport paces requests to the real API and keeps the model's answers, so
+// a failing live test can show what the model said.
+type liveTransport struct {
+	answers []string
+}
+
+func (l *liveTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	time.Sleep(time.Until(lastLiveCall.Add(liveCallInterval)))
+	lastLiveCall = time.Now()
+	resp, err := http.DefaultTransport.RoundTrip(req)
+	if err != nil {
+		return nil, err
+	}
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		return nil, err
+	}
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+	var answer genai.GenerateContentResponse
+	if resp.StatusCode == http.StatusOK && json.Unmarshal(body, &answer) == nil {
+		l.answers = append(l.answers, answer.Text())
+	}
+	return resp, nil
+}
+
+// newLiveGemini returns an extractor for the real API, or skips the test unless
+// GEMINI_LIVE_TEST=1 is set.
+func newLiveGemini(t *testing.T) (*Gemini, *liveTransport) {
+	t.Helper()
+	if os.Getenv("GEMINI_LIVE_TEST") != "1" {
+		t.Skip("set GEMINI_LIVE_TEST=1 and GEMINI_API_KEY to run")
+	}
+	key := os.Getenv("GEMINI_API_KEY")
+	g, err := NewGemini(ctx, key, "gemini-3.5-flash-lite", "")
+	if err != nil {
+		t.Fatalf("NewGemini: %v", err)
+	}
+	live := &liveTransport{}
+	g.client, err = genai.NewClient(ctx, &genai.ClientConfig{
+		APIKey:     key,
+		Backend:    genai.BackendGeminiAPI,
+		HTTPClient: &http.Client{Transport: live},
+	})
+	if err != nil {
+		t.Fatalf("new live client: %v", err)
+	}
+	// Long enough to wait out the per-minute limit if something else uses the key.
+	g.RetryDelays = []time.Duration{20 * time.Second, 40 * time.Second}
+	return g, live
 }
 
 func TestExtractRecordedResponse(t *testing.T) {
@@ -297,13 +358,7 @@ func TestBuildUserPromptTruncates(t *testing.T) {
 // It exercises the software-only filter: a programming bundle yields deals, a game
 // bundle yields none.
 func TestExtractLive(t *testing.T) {
-	if os.Getenv("GEMINI_LIVE_TEST") != "1" {
-		t.Skip("set GEMINI_LIVE_TEST=1 and GEMINI_API_KEY to run")
-	}
-	g, err := NewGemini(ctx, os.Getenv("GEMINI_API_KEY"), "gemini-3.5-flash-lite", "")
-	if err != nil {
-		t.Fatalf("NewGemini: %v", err)
-	}
+	g, _ := newLiveGemini(t)
 
 	tests := []struct {
 		name     string
@@ -422,7 +477,7 @@ func TestCondenseSystemInstruction(t *testing.T) {
 // model behaviour is verified by TestCondenseLiveRepeats.
 func TestRepeatSystemInstruction(t *testing.T) {
 	lower := strings.ToLower(repeatSystemInstruction)
-	for _, want := range []string{"announced", "set product to", "set repeats to", "new sale name", "a sale never does", "cite only ids"} {
+	for _, want := range []string{"announced", "set kind to", "set product to", "set repeats to", "new sale name", "a sale never does", "cite only ids"} {
 		if !strings.Contains(lower, want) {
 			t.Errorf("repeatSystemInstruction missing %q", want)
 		}
@@ -502,13 +557,15 @@ func TestCondenseMarksRepeats(t *testing.T) {
 		name, verdicts string
 		want           []int64 // Repeats of each bullet
 	}{
-		{"sale repeats a sale", `[{"number":1,"product":null,"repeats":478},{"number":2,"product":null,"repeats":null}]`, []int64{478, 0}},
-		{"book is not covered by a sale", `[{"number":2,"product":"Go in Practice, Second Edition","repeats":478}]`, []int64{0, 0}},
-		{"announced book", `[{"number":2,"product":"Grokking relational database design","repeats":482}]`, []int64{0, 482}},
-		{"announced book blamed on a sale", `[{"number":2,"product":"Grokking Relational Database Design","repeats":478}]`, []int64{0, 478}},
-		{"announced book at a new price", `[{"number":2,"product":"Grokking Relational Database Design","repeats":null}]`, []int64{0, 0}},
-		{"part of a word is not a name", `[{"number":2,"product":"Data","repeats":478}]`, []int64{0, 0}},
-		{"unknown numbers", `[{"number":0,"product":null,"repeats":478},{"number":3,"product":null,"repeats":478}]`, []int64{0, 0}},
+		{"sale repeats a sale", `[{"number":1,"kind":"sale","product":null,"repeats":478},{"number":2,"kind":"sale","product":null,"repeats":null}]`, []int64{478, 0}},
+		{"sale with a name is still a sale", `[{"number":1,"kind":"sale","product":"select infrastructure titles","repeats":478}]`, []int64{478, 0}},
+		{"book is not covered by a sale", `[{"number":2,"kind":"single","product":"Go in Practice, Second Edition","repeats":478}]`, []int64{0, 0}},
+		{"book without a name", `[{"number":2,"kind":"single","product":null,"repeats":478}]`, []int64{0, 0}},
+		{"announced book", `[{"number":2,"kind":"single","product":"Grokking relational database design","repeats":482}]`, []int64{0, 482}},
+		{"announced book blamed on a sale", `[{"number":2,"kind":"single","product":"Grokking Relational Database Design","repeats":478}]`, []int64{0, 478}},
+		{"announced book at a new price", `[{"number":2,"kind":"single","product":"Grokking Relational Database Design","repeats":null}]`, []int64{0, 0}},
+		{"part of a word is not a name", `[{"number":2,"kind":"single","product":"Data","repeats":478}]`, []int64{0, 0}},
+		{"unknown numbers", `[{"number":0,"kind":"sale","product":null,"repeats":478},{"number":3,"kind":"sale","product":null,"repeats":478}]`, []int64{0, 0}},
 		{"no answer", ``, []int64{0, 0}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -569,13 +626,7 @@ func TestCondenseMalformedJSONNotRetried(t *testing.T) {
 // umbrella promotion and the webinar. The sale-priced book must NOT get its
 // own entry.
 func TestExtractLiveCollapsesPromotions(t *testing.T) {
-	if os.Getenv("GEMINI_LIVE_TEST") != "1" {
-		t.Skip("set GEMINI_LIVE_TEST=1 and GEMINI_API_KEY to run")
-	}
-	g, err := NewGemini(ctx, os.Getenv("GEMINI_API_KEY"), "gemini-3.5-flash-lite", "")
-	if err != nil {
-		t.Fatalf("NewGemini: %v", err)
-	}
+	g, _ := newLiveGemini(t)
 
 	email := mailparse.Email{
 		From:    "Manning Publications <promo@manning.com>",
@@ -616,13 +667,7 @@ Free live webinar: The Rust Journey — Exploring Safe Systems Programming. http
 // handful of Manning bullets citing only queued ids, with no bullet for the
 // sale-priced books. It runs a few times because the model's answers vary.
 func TestCondenseLive(t *testing.T) {
-	if os.Getenv("GEMINI_LIVE_TEST") != "1" {
-		t.Skip("set GEMINI_LIVE_TEST=1 and GEMINI_API_KEY to run")
-	}
-	g, err := NewGemini(ctx, os.Getenv("GEMINI_API_KEY"), "gemini-3.5-flash-lite", "")
-	if err != nil {
-		t.Fatalf("NewGemini: %v", err)
-	}
+	g, live := newLiveGemini(t)
 
 	src := "Manning Publications"
 	queued := []store.Deal{
@@ -647,7 +692,7 @@ func TestCondenseLive(t *testing.T) {
 	}
 	for run := range 3 {
 		t.Run(fmt.Sprint(run+1), func(t *testing.T) {
-			t.Parallel()
+			live.answers = nil
 			groups, err := g.Condense(ctx, queued, nil)
 			if err != nil {
 				t.Fatalf("Condense: %v", err)
@@ -672,6 +717,9 @@ func TestCondenseLive(t *testing.T) {
 			if !sawWebinar {
 				t.Errorf("expected a bullet for the free Rust webinar")
 			}
+			if t.Failed() {
+				t.Logf("model said %s", strings.Join(live.answers, "\n"))
+			}
 		})
 	}
 }
@@ -681,15 +729,10 @@ func TestCondenseLive(t *testing.T) {
 // announcing its running storewide sale under new names. A sale that was already
 // announced must be marked as a repeat, while a deeper one must not. A single
 // book is news unless that book was announced, whatever sales were. Each case
-// runs a few times because the model's answers vary.
+// runs a few times because the model's answers vary, which takes about three
+// minutes at the free tier's pace.
 func TestCondenseLiveRepeats(t *testing.T) {
-	if os.Getenv("GEMINI_LIVE_TEST") != "1" {
-		t.Skip("set GEMINI_LIVE_TEST=1 and GEMINI_API_KEY to run")
-	}
-	g, err := NewGemini(ctx, os.Getenv("GEMINI_API_KEY"), "gemini-3.5-flash-lite", "")
-	if err != nil {
-		t.Fatalf("NewGemini: %v", err)
-	}
+	g, live := newLiveGemini(t)
 
 	src := "Manning Publications"
 	recent := []store.Deal{
@@ -729,7 +772,7 @@ func TestCondenseLiveRepeats(t *testing.T) {
 	} {
 		for run := range 3 {
 			t.Run(fmt.Sprintf("%s/%d", tc.name, run+1), func(t *testing.T) {
-				t.Parallel()
+				live.answers = nil
 				groups, err := g.Condense(ctx, tc.queued, recent)
 				if err != nil {
 					t.Fatalf("Condense: %v", err)
@@ -745,7 +788,7 @@ func TestCondenseLiveRepeats(t *testing.T) {
 				}
 				slices.Sort(got)
 				if !slices.Equal(got, tc.want) {
-					t.Errorf("reported as new = %v, want %v; model said %+v", got, tc.want, groups)
+					t.Errorf("reported as new = %v, want %v; model said\n%s", got, tc.want, strings.Join(live.answers, "\n"))
 				}
 			})
 		}
