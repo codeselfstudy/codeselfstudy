@@ -303,17 +303,19 @@ func (s *Store) UnpostedDeals(ctx context.Context, limit int) ([]Deal, error) {
 	return deals, rows.Err()
 }
 
-// RecentlyPostedDeals returns deals included in a digest posted after since,
-// newest digest first, capped at limit (limit <= 0 means no cap). The digest
-// condenser feeds these to the model as "already announced" so an ongoing
-// promotion re-extracted from a later email is not re-posted.
+// RecentlyPostedDeals returns deals that were included in a digest and were
+// posted or seen again after since, most recent first, capped at limit
+// (limit <= 0 means no cap). The digest condenser feeds these to the model as
+// "already announced" so an ongoing promotion re-extracted from a later email is
+// not re-posted. A later sighting counts because UpsertDeal does not re-queue a
+// deal that keeps coming back, so its digest can be much older than the sale is.
 func (s *Store) RecentlyPostedDeals(ctx context.Context, since time.Time, limit int) ([]Deal, error) {
 	query := `SELECT d.id, d.email_id, d.dedupe_key, d.source, d.title, d.url, d.price, d.ends_at,
 	                 d.description, d.first_seen_at, d.last_seen_at, d.seen_count, d.posted_in_digest_id
 	          FROM deals d
 	          JOIN digests g ON g.id = d.posted_in_digest_id
-	          WHERE g.posted_at > ?
-	          ORDER BY g.posted_at DESC, d.id`
+	          WHERE MAX(g.posted_at, d.last_seen_at) > ?
+	          ORDER BY MAX(g.posted_at, d.last_seen_at) DESC, d.id`
 	args := []any{formatTime(since.UTC())}
 	if limit > 0 {
 		query += " LIMIT ?"

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -268,6 +269,47 @@ func TestRecentlyPostedDeals(t *testing.T) {
 	}
 	if len(got) != 1 || got[0].Title != "New Bundle" {
 		t.Fatalf("RecentlyPostedDeals limit = %+v, want just New Bundle", got)
+	}
+}
+
+// A sale that keeps coming back under one title is not posted again, so its
+// digest gets old while the sale is still running. It must stay in the list, or
+// the same sale would be announced again as soon as the vendor renames it.
+func TestRecentlyPostedDealsCountsLaterSightings(t *testing.T) {
+	s := newStore(t)
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	set := fixedClock(s, t0)
+	e := mustInsertEmail(t, s, "<rps@x>")
+	day := 24 * time.Hour
+	window := 45 * day
+
+	seedPostedDeal(t, s, set, e.ID, "Running Sale", t0)
+	seedPostedDeal(t, s, set, e.ID, "Finished Sale", t0)
+	seedPostedDeal(t, s, set, e.ID, "New Bundle", t0.Add(20*day))
+
+	seen, err := s.RecentlyPostedDeals(ctx, t0.Add(-day), 0)
+	if err != nil {
+		t.Fatalf("RecentlyPostedDeals: %v", err)
+	}
+	set(t0.Add(28 * day))
+	for _, d := range seen {
+		if d.Title == "Running Sale" {
+			if err := s.UpsertDeal(ctx, d, t0.Add(28*day-window)); err != nil {
+				t.Fatalf("UpsertDeal: %v", err)
+			}
+		}
+	}
+
+	got, err := s.RecentlyPostedDeals(ctx, t0.Add(56*day-window), 0)
+	if err != nil {
+		t.Fatalf("RecentlyPostedDeals: %v", err)
+	}
+	var titles []string
+	for _, d := range got {
+		titles = append(titles, d.Title)
+	}
+	if want := []string{"Running Sale", "New Bundle"}; !slices.Equal(titles, want) {
+		t.Errorf("RecentlyPostedDeals = %q, want %q", titles, want)
 	}
 }
 
