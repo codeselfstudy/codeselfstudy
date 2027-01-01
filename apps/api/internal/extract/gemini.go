@@ -9,6 +9,7 @@ import (
 	"net"
 	"strings"
 	"time"
+	"unicode"
 
 	"google.golang.org/genai"
 
@@ -42,23 +43,29 @@ If the email has no software deals (receipts, shipping notices, account or secur
 Respond only with the JSON array described by the schema.`
 
 const condenseSystemInstruction = `You condense a list of software deals into the essential offers for a Slack digest, grouped by vendor.
-The QUEUED list holds the deals to condense, one per line: id | source | title | price | ends | description. The ANNOUNCED list holds the offers already posted, newest first, in the same format.
-Work in two steps.
-
-Step 1: choose the offers. Use only the QUEUED list in this step and ignore ANNOUNCED.
-Omit any QUEUED entry that is out of scope under these rules:
+The DEALS list holds the deals to condense, one per line: id | source | title | price | ends | description.
+Omit any deal that is out of scope under these rules:
 ` + scopeRules + `
-Merge queued entries that describe the same underlying offer into a single bullet — vendors restate one promotion under many wordings.
-Omit a product when another QUEUED entry is a broader promotion that already gives it the same discount (a book at 50% off while a 50%-off-everything sale is also in QUEUED); keep products with a genuinely distinct offer, such as a free item, a deeper discount, or a price the promotion does not explain. Never omit a product because of a sale in ANNOUNCED.
-Every offer that remains gets a bullet.
+Merge deals that describe the same underlying offer into a single bullet — vendors restate one promotion under many wordings.
+Omit a product whose only offer is the discount of a broader promotion in the list applied to it (a book at 50% off when the list also has a 50%-off-everything sale); keep products with a genuinely distinct offer, such as a free item, a deeper discount, or a price that no promotion in the list explains.
+Each bullet cites the id of one deal that best represents the offer, and states the offer as a short phrase with the price folded in, e.g. "50% off all books", "liveVideos / liveProjects $10 each", "Free webinar: The Rust Journey". For a bundle, name its subject, e.g. "Python books by O'Reilly, $5–$25". Leave end dates out of the text; they are added to each bullet automatically.
+Copy prices and facts only from the list; never invent or embellish. Cite only ids from the list.
+Group bullets by the deals' source. Return an empty array when every deal was omitted.
+Respond only with the JSON array described by the schema.`
 
-Step 2: mark the repeats. Vendors run the same promotion again and again under new names, and readers do not want to see it twice. Compare each bullet with the ANNOUNCED offers of the same vendor, and set repeats to the id of the one that already covers it, or to null when none does. Return a repeated offer with repeats set rather than leaving it out; it is dropped before posting.
-For one named product, such as a single book, course, bundle or webinar, only an ANNOUNCED entry for that same product covers it. A sale never does, whatever its discount: a book titled "Grokking Statistics" at 50% off is new even when 50% off all books was announced.
-For a sale on many products, judge by what is discounted and by how much. A new sale name, holiday, wording, or end date does not make it new, and neither does the earlier sale having ended: "Back-to-School Savings" with 40% off courses and $5 ebooks repeats "Spring Sale" with 40% off courses and $5 ebooks. An announced sale covers the same products, or a selection of them, at the same or a smaller discount: 50% off everything covers 50% off Python titles. A bigger discount, a lower price, or products the earlier sale left out are new. When only part of a sale is new, state just that part and set repeats to null.
-
-Each bullet cites the id of one QUEUED deal that best represents the offer, and states the offer as a short phrase with the price folded in, e.g. "50% off all books", "liveVideos / liveProjects $10 each", "Free webinar: The Rust Journey". For a bundle, name its subject, e.g. "Python books by O'Reilly, $5–$25". Leave end dates out of the text; they are added to each bullet automatically.
-Copy prices and facts only from the lists; never invent or embellish. Cite only ids from the QUEUED list in deal_id, and only ids from the ANNOUNCED list in repeats.
-Group bullets by the deals' source. Return an empty array when every QUEUED entry was omitted.
+// repeatSystemInstruction covers the second half of condensing: which offers
+// were announced before. It is a separate call because one prompt doing both
+// jobs made the model drop new books over an announced sale, or keep books that
+// a queued sale already covered.
+const repeatSystemInstruction = `You check whether software deals that are about to be posted in a Slack digest were already announced there. Vendors run the same promotion again and again under new names, and readers do not want to see it twice.
+The NEW list holds the offers to check, one per line: number | vendor | deal title | offer. The ANNOUNCED list holds the offers already posted, newest first, one per line: id | source | title | price | ends | description.
+Return one entry for every NEW offer, with its number.
+Set product to the name of the one book, course or webinar on offer, without its price or format. Set it to null for anything else, such as a sale on several products, a bundle, or a subscription.
+Set repeats to the id of the ANNOUNCED offer from the same vendor that already covers the NEW offer, or to null when none does.
+When product is set, only an ANNOUNCED entry for that same product covers it, and only if its price was no higher. A sale never does, whatever its discount: a book titled "Grokking Statistics" at 50% off is new even when 50% off all books was announced.
+A bundle is covered only by an ANNOUNCED entry for the same bundle, even if it is worded differently.
+For a sale on many products, judge by what is discounted and by how much. A new sale name, holiday, wording, or end date does not make it new, and neither does the earlier sale having ended: "Back-to-School Savings" with 40% off courses and $5 ebooks repeats "Spring Sale" with 40% off courses and $5 ebooks. An announced sale covers the same products, or a selection of them, at the same or a smaller discount: 50% off everything covers 50% off Python titles. When several ANNOUNCED entries cover the parts of a sale between them, it is a repeat too; cite the one that covers the most. A bigger discount, a lower price, or products the earlier sales left out are new.
+Cite only ids from the ANNOUNCED list.
 Respond only with the JSON array described by the schema.`
 
 const enrichSystemInstruction = `You read the text of one deal's landing page and report two facts about the current offer: when it ends and what it costs.
@@ -85,6 +92,7 @@ type Gemini struct {
 	genConfig      *genai.GenerateContentConfig
 	enrichConfig   *genai.GenerateContentConfig
 	condenseConfig *genai.GenerateContentConfig
+	repeatConfig   *genai.GenerateContentConfig
 
 	// MaxAttempts is the total number of attempts (including the first) on
 	// retriable errors. RetryDelays is the base backoff before each retry.
@@ -109,6 +117,7 @@ func NewGemini(ctx context.Context, apiKey, model, baseURL string) (*Gemini, err
 		genConfig:      dealGenConfig(),
 		enrichConfig:   enrichGenConfig(),
 		condenseConfig: condenseGenConfig(),
+		repeatConfig:   repeatGenConfig(),
 		MaxAttempts:    3,
 		RetryDelays:    defaultRetryDelays,
 	}, nil
@@ -152,17 +161,36 @@ func condenseGenConfig() *genai.GenerateContentConfig {
 					"bullets": {Type: genai.TypeArray, Items: &genai.Schema{
 						Type: genai.TypeObject,
 						Properties: map[string]*genai.Schema{
-							"deal_id": {Type: genai.TypeInteger, Description: "id of the QUEUED deal this bullet represents"},
+							"deal_id": {Type: genai.TypeInteger, Description: "id of the deal this bullet represents"},
 							"text":    {Type: genai.TypeString, Description: `short offer phrase with the price folded in, e.g. "50% off all books"`},
-							"repeats": {Type: genai.TypeInteger, Nullable: genai.Ptr(true), Description: "id of the ANNOUNCED offer that already covers this one; null when the offer is new"},
 						},
-						// Stating the offer first gives the model its own summary to
-						// compare. Requiring repeats makes it decide every time.
-						PropertyOrdering: []string{"deal_id", "text", "repeats"},
-						Required:         []string{"deal_id", "text", "repeats"},
+						Required: []string{"deal_id", "text"},
 					}},
 				},
 				Required: []string{"source", "bullets"},
+			},
+		},
+	}
+}
+
+// repeatGenConfig forces a JSON response with one entry per checked offer.
+func repeatGenConfig() *genai.GenerateContentConfig {
+	return &genai.GenerateContentConfig{
+		SystemInstruction: genai.NewContentFromText(repeatSystemInstruction, genai.RoleUser),
+		ResponseMIMEType:  "application/json",
+		ResponseSchema: &genai.Schema{
+			Type: genai.TypeArray,
+			Items: &genai.Schema{
+				Type: genai.TypeObject,
+				Properties: map[string]*genai.Schema{
+					"number":  {Type: genai.TypeInteger, Description: "number of the NEW offer"},
+					"product": {Type: genai.TypeString, Nullable: genai.Ptr(true), Description: "name of the one book, course or webinar on offer; null for a sale, bundle or subscription"},
+					"repeats": {Type: genai.TypeInteger, Nullable: genai.Ptr(true), Description: "id of the ANNOUNCED offer that already covers this one; null when the offer is new"},
+				},
+				// Naming the product first settles which rule applies. Requiring
+				// every field makes the model decide each time.
+				PropertyOrdering: []string{"number", "product", "repeats"},
+				Required:         []string{"number", "product", "repeats"},
 			},
 		},
 	}
@@ -205,27 +233,101 @@ func (g *Gemini) EnrichFromPage(ctx context.Context, title, pageText string, sen
 	return parseEnrichment(text)
 }
 
-// Condense implements digest.Condenser: one model call over the queued deals,
-// with the recently-announced ones as suppression context, returning per-source
-// essential bullets that cite queued deal ids. Retry behavior matches Extract;
-// the caller (digest.Run) validates the cited ids and falls back to the plain
-// digest format on any error.
+// Condense implements digest.Condenser. One model call turns the queued deals
+// into per-source essential bullets that cite queued deal ids. When anything was
+// announced recently, a second call marks the bullets that repeat it. Retry
+// behavior matches Extract; the caller (digest.Run) validates the cited ids and
+// falls back to the plain digest format on any error.
 func (g *Gemini) Condense(ctx context.Context, queued, recent []store.Deal) ([]digest.CondensedGroup, error) {
-	text, err := g.generateText(ctx, buildCondensePrompt(queued, recent), g.condenseConfig)
+	text, err := g.generateText(ctx, buildCondensePrompt(queued), g.condenseConfig)
 	if err != nil {
 		return nil, err
 	}
-	return parseCondensed(text)
+	groups, err := parseCondensed(text)
+	if err != nil {
+		return nil, err
+	}
+	if err := g.markRepeats(ctx, groups, queued, recent); err != nil {
+		return nil, fmt.Errorf("check repeats: %w", err)
+	}
+	return groups, nil
 }
 
-// buildCondensePrompt lists both deal sets in the line format the condense
-// instruction documents. Newlines inside fields are flattened so one deal is
-// always one line.
-func buildCondensePrompt(queued, recent []store.Deal) string {
+// markRepeats sets Repeats on the bullets in groups that offer something in
+// recent again. A bullet the model says nothing about stays new.
+//
+// The model tends to call a single book a repeat because a storewide sale was
+// announced, so that verdict only counts when the book itself was announced.
+func (g *Gemini) markRepeats(ctx context.Context, groups []digest.CondensedGroup, queued, recent []store.Deal) error {
+	var bullets []*digest.Bullet
+	for i := range groups {
+		for j := range groups[i].Bullets {
+			bullets = append(bullets, &groups[i].Bullets[j])
+		}
+	}
+	if len(bullets) == 0 || len(recent) == 0 {
+		return nil
+	}
+	text, err := g.generateText(ctx, buildRepeatPrompt(bullets, queued, recent), g.repeatConfig)
+	if err != nil {
+		return err
+	}
+	verdicts, err := parseRepeats(text)
+	if err != nil {
+		return err
+	}
+	for _, v := range verdicts {
+		if v.Number < 1 || v.Number > len(bullets) {
+			continue
+		}
+		if v.Product != "" && !productAnnounced(v.Product, recent) {
+			continue
+		}
+		bullets[v.Number-1].Repeats = v.Repeats
+	}
+	return nil
+}
+
+// productAnnounced reports whether the title of a deal in recent names product,
+// ignoring case and punctuation.
+func productAnnounced(product string, recent []store.Deal) bool {
+	words := func(s string) string {
+		return " " + strings.Join(strings.FieldsFunc(strings.ToLower(s), func(r rune) bool {
+			return !unicode.IsLetter(r) && !unicode.IsDigit(r)
+		}), " ") + " "
+	}
+	name := words(product)
+	for _, d := range recent {
+		if strings.Contains(words(d.Title), name) {
+			return true
+		}
+	}
+	return false
+}
+
+// buildCondensePrompt lists the queued deals in the line format the condense
+// instruction documents.
+func buildCondensePrompt(queued []store.Deal) string {
 	var b strings.Builder
-	b.WriteString("QUEUED:\n")
+	b.WriteString("DEALS:\n")
 	for _, d := range queued {
 		writeDealLine(&b, d)
+	}
+	return b.String()
+}
+
+// buildRepeatPrompt lists the condensed bullets, numbered from 1, and the
+// announced deals in the line formats the repeat instruction documents.
+func buildRepeatPrompt(bullets []*digest.Bullet, queued, recent []store.Deal) string {
+	dealByID := make(map[int64]store.Deal, len(queued))
+	for _, d := range queued {
+		dealByID[d.ID] = d
+	}
+	var b strings.Builder
+	b.WriteString("NEW:\n")
+	for i, bullet := range bullets {
+		d := dealByID[bullet.DealID]
+		fmt.Fprintf(&b, "%d | %s | %s | %s\n", i+1, oneLine(d.Source), oneLine(d.Title), oneLine(bullet.Text))
 	}
 	b.WriteString("\nANNOUNCED:\n")
 	for _, d := range recent {
@@ -234,10 +336,12 @@ func buildCondensePrompt(queued, recent []store.Deal) string {
 	return b.String()
 }
 
+// oneLine flattens newlines inside a field so one deal is always one line.
+func oneLine(s string) string {
+	return strings.Join(strings.Fields(s), " ")
+}
+
 func writeDealLine(b *strings.Builder, d store.Deal) {
-	oneLine := func(s string) string {
-		return strings.Join(strings.Fields(s), " ")
-	}
 	fmt.Fprintf(b, "%d | %s | %s | %s | %s | %s\n",
 		d.ID, oneLine(d.Source), oneLine(d.Title), oneLine(d.Price), d.EndsAt, oneLine(d.Description))
 }
@@ -250,9 +354,8 @@ func parseCondensed(text string) ([]digest.CondensedGroup, error) {
 	var wire []struct {
 		Source  string `json:"source"`
 		Bullets []struct {
-			DealID  int64  `json:"deal_id"`
-			Text    string `json:"text"`
-			Repeats int64  `json:"repeats"`
+			DealID int64  `json:"deal_id"`
+			Text   string `json:"text"`
 		} `json:"bullets"`
 	}
 	if err := json.Unmarshal([]byte(text), &wire); err != nil {
@@ -262,11 +365,31 @@ func parseCondensed(text string) ([]digest.CondensedGroup, error) {
 	for _, w := range wire {
 		g := digest.CondensedGroup{Source: w.Source}
 		for _, b := range w.Bullets {
-			g.Bullets = append(g.Bullets, digest.Bullet{DealID: b.DealID, Text: b.Text, Repeats: b.Repeats})
+			g.Bullets = append(g.Bullets, digest.Bullet{DealID: b.DealID, Text: b.Text})
 		}
 		groups = append(groups, g)
 	}
 	return groups, nil
+}
+
+// repeatVerdict is the model's answer for one checked offer. Product and Repeats
+// are empty when the model returned null.
+type repeatVerdict struct {
+	Number  int    `json:"number"`
+	Product string `json:"product"`
+	Repeats int64  `json:"repeats"`
+}
+
+func parseRepeats(text string) ([]repeatVerdict, error) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return nil, nil
+	}
+	var verdicts []repeatVerdict
+	if err := json.Unmarshal([]byte(text), &verdicts); err != nil {
+		return nil, fmt.Errorf("parse repeats json: %w", err)
+	}
+	return verdicts, nil
 }
 
 // generateText calls the model with retries on retriable errors (HTTP 429 /

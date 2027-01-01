@@ -25,7 +25,7 @@ import (
 // failure the digest posts in the plain per-deal format and Run reports the
 // condense error alongside posted=true so the caller can log it. When the
 // condenser finds nothing new to say (every queued offer is equivalent to one
-// announced within repostAfter), nothing posts to Slack, but the deals are still
+// announced or seen again within repostAfter), nothing posts to Slack, but the deals are still
 // marked posted so they stop re-queueing — the digest row then records a postless
 // cycle, which does not use up the interval, and Run returns posted=false.
 //

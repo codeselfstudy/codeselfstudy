@@ -403,36 +403,74 @@ func TestSystemInstructionCollapsesPromotions(t *testing.T) {
 }
 
 // TestCondenseSystemInstruction locks the condense rules — merge rewordings,
-// drop sale-priced products, suppress already-announced offers, cite only
-// given ids — so the prompt can't silently regress. The model behaviour is
-// verified by TestCondenseLive.
+// drop sale-priced products, cite only given ids — so the prompt can't silently
+// regress. The model behaviour is verified by TestCondenseLive.
 func TestCondenseSystemInstruction(t *testing.T) {
 	lower := strings.ToLower(condenseSystemInstruction)
-	for _, want := range []string{"queued", "announced", "merge", "cite only ids", "never invent", "set repeats to", "new sale name", "never omit a product because of a sale in announced"} {
+	for _, want := range []string{"merge", "omit a product whose only offer", "cite only ids", "never invent"} {
 		if !strings.Contains(lower, want) {
 			t.Errorf("condenseSystemInstruction missing %q", want)
+		}
+	}
+	// Seeing announced offers here made the model drop new books over old sales.
+	if strings.Contains(lower, "announced") {
+		t.Error("condenseSystemInstruction mentions announced offers, which the repeat check handles")
+	}
+}
+
+// TestRepeatSystemInstruction locks the rules for spotting a repeated offer. The
+// model behaviour is verified by TestCondenseLiveRepeats.
+func TestRepeatSystemInstruction(t *testing.T) {
+	lower := strings.ToLower(repeatSystemInstruction)
+	for _, want := range []string{"announced", "set product to", "set repeats to", "new sale name", "a sale never does", "cite only ids"} {
+		if !strings.Contains(lower, want) {
+			t.Errorf("repeatSystemInstruction missing %q", want)
 		}
 	}
 }
 
 func TestBuildCondensePrompt(t *testing.T) {
-	queued := []store.Deal{{ID: 7, Source: "Manning", Title: "Sale A", Price: "50% off", EndsAt: "2026-07-31", Description: "line one\nline two"}}
+	got := buildCondensePrompt([]store.Deal{{ID: 7, Source: "Manning", Title: "Sale A", Price: "50% off", EndsAt: "2026-07-31", Description: "line one\nline two"}})
+	want := "DEALS:\n7 | Manning | Sale A | 50% off | 2026-07-31 | line one line two\n"
+	if got != want {
+		t.Errorf("prompt = %q, want %q", got, want)
+	}
+}
+
+func TestBuildRepeatPrompt(t *testing.T) {
+	bullets := []*digest.Bullet{{DealID: 7, Text: "50% off all\nbooks"}, {DealID: 8, Text: "Free webinar"}}
+	queued := []store.Deal{{ID: 8, Source: "Manning", Title: "Webinar"}, {ID: 7, Source: "Manning", Title: "Sale A"}}
 	recent := []store.Deal{{ID: 3, Source: "Manning", Title: "Old Sale"}}
-	got := buildCondensePrompt(queued, recent)
-	for _, want := range []string{
-		"QUEUED:\n7 | Manning | Sale A | 50% off | 2026-07-31 | line one line two\n",
-		"ANNOUNCED:\n3 | Manning | Old Sale |  |  | \n",
-	} {
-		if !strings.Contains(got, want) {
-			t.Errorf("prompt missing %q:\n%s", want, got)
+	got := buildRepeatPrompt(bullets, queued, recent)
+	want := "NEW:\n1 | Manning | Sale A | 50% off all books\n2 | Manning | Webinar | Free webinar\n" +
+		"\nANNOUNCED:\n3 | Manning | Old Sale |  |  | \n"
+	if got != want {
+		t.Errorf("prompt = %q, want %q", got, want)
+	}
+}
+
+// condenseHandler answers the condense call with condensed and the repeat check
+// with repeats, and counts the repeat checks.
+func condenseHandler(t *testing.T, condensed, repeats string, checks *int32) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read request: %v", err)
 		}
+		if strings.Contains(string(body), "ANNOUNCED:") {
+			atomic.AddInt32(checks, 1)
+			w.Write(geminiEnvelope(repeats))
+			return
+		}
+		w.Write(geminiEnvelope(condensed))
 	}
 }
 
 func TestCondenseParsesResponse(t *testing.T) {
-	g := newTestGemini(t, func(w http.ResponseWriter, r *http.Request) {
-		w.Write(geminiEnvelope(`[{"source":"Manning","bullets":[{"deal_id":7,"text":"50% off all books"},{"deal_id":9,"text":"Free webinar: The Rust Journey","repeats":null},{"deal_id":11,"text":"$10 liveProjects","repeats":3}]}]`))
-	})
+	var checks int32
+	g := newTestGemini(t, condenseHandler(t,
+		`[{"source":"Manning","bullets":[{"deal_id":7,"text":"50% off all books"},{"deal_id":9,"text":"Free webinar: The Rust Journey"}]}]`,
+		`[]`, &checks))
 	groups, err := g.Condense(ctx, []store.Deal{{ID: 7}, {ID: 9}}, nil)
 	if err != nil {
 		t.Fatalf("Condense: %v", err)
@@ -442,11 +480,71 @@ func TestCondenseParsesResponse(t *testing.T) {
 		Bullets: []digest.Bullet{
 			{DealID: 7, Text: "50% off all books"},
 			{DealID: 9, Text: "Free webinar: The Rust Journey"},
-			{DealID: 11, Text: "$10 liveProjects", Repeats: 3},
 		},
 	}}
 	if !reflect.DeepEqual(groups, want) {
 		t.Errorf("Condense = %+v, want %+v", groups, want)
+	}
+	if checks != 0 {
+		t.Errorf("made %d repeat checks with nothing announced, want 0", checks)
+	}
+}
+
+// TestCondenseMarksRepeats covers what the repeat check's answer does to each
+// bullet. The model really did call "Go in Practice" a repeat of a storewide
+// sale, which must not stand: only an announced entry for that book covers it.
+func TestCondenseMarksRepeats(t *testing.T) {
+	recent := []store.Deal{
+		{ID: 482, Title: "Last day: Grokking Relational Database Design!"},
+		{ID: 478, Title: "Countdown to 2027 Mega Sale", Description: "Half off everything, including Go in Practice."},
+	}
+	for _, tc := range []struct {
+		name, verdicts string
+		want           []int64 // Repeats of each bullet
+	}{
+		{"sale repeats a sale", `[{"number":1,"product":null,"repeats":478},{"number":2,"product":null,"repeats":null}]`, []int64{478, 0}},
+		{"book is not covered by a sale", `[{"number":2,"product":"Go in Practice, Second Edition","repeats":478}]`, []int64{0, 0}},
+		{"announced book", `[{"number":2,"product":"Grokking relational database design","repeats":482}]`, []int64{0, 482}},
+		{"announced book blamed on a sale", `[{"number":2,"product":"Grokking Relational Database Design","repeats":478}]`, []int64{0, 478}},
+		{"announced book at a new price", `[{"number":2,"product":"Grokking Relational Database Design","repeats":null}]`, []int64{0, 0}},
+		{"part of a word is not a name", `[{"number":2,"product":"Data","repeats":478}]`, []int64{0, 0}},
+		{"unknown numbers", `[{"number":0,"product":null,"repeats":478},{"number":3,"product":null,"repeats":478}]`, []int64{0, 0}},
+		{"no answer", ``, []int64{0, 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var checks int32
+			g := newTestGemini(t, condenseHandler(t,
+				`[{"source":"Manning","bullets":[{"deal_id":1,"text":"50% off all books"}]},{"source":"Manning","bullets":[{"deal_id":2,"text":"A book, $27.49"}]}]`,
+				tc.verdicts, &checks))
+			groups, err := g.Condense(ctx, []store.Deal{{ID: 1}, {ID: 2}}, recent)
+			if err != nil {
+				t.Fatalf("Condense: %v", err)
+			}
+			var got []int64
+			for _, g := range groups {
+				for _, b := range g.Bullets {
+					got = append(got, b.Repeats)
+				}
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("Repeats = %v, want %v", got, tc.want)
+			}
+			if checks != 1 {
+				t.Errorf("made %d repeat checks, want 1", checks)
+			}
+		})
+	}
+}
+
+func TestCondenseRepeatCheckMalformed(t *testing.T) {
+	var checks int32
+	g := newTestGemini(t, condenseHandler(t,
+		`[{"source":"Manning","bullets":[{"deal_id":1,"text":"50% off all books"}]}]`, `not json`, &checks))
+	if _, err := g.Condense(ctx, []store.Deal{{ID: 1}}, []store.Deal{{ID: 3}}); err == nil {
+		t.Fatal("expected parse error")
+	}
+	if checks != 1 {
+		t.Errorf("made %d repeat checks, want 1 (no retry on parse error)", checks)
 	}
 }
 
@@ -516,7 +614,7 @@ Free live webinar: The Rust Journey — Exploring Safe Systems Programming. http
 // key. A screenshot-shaped queue — one sale under four wordings, one $10 promo
 // under three, sale-priced books, and one free webinar — must condense to a
 // handful of Manning bullets citing only queued ids, with no bullet for the
-// sale-priced books.
+// sale-priced books. It runs a few times because the model's answers vary.
 func TestCondenseLive(t *testing.T) {
 	if os.Getenv("GEMINI_LIVE_TEST") != "1" {
 		t.Skip("set GEMINI_LIVE_TEST=1 and GEMINI_API_KEY to run")
@@ -543,33 +641,38 @@ func TestCondenseLive(t *testing.T) {
 		{ID: 13, Source: src, Title: "Build an AI Agent (From Scratch)", Price: "50% off", EndsAt: "2026-07-31"},
 	}
 
-	groups, err := g.Condense(ctx, queued, nil)
-	if err != nil {
-		t.Fatalf("Condense: %v", err)
-	}
-	t.Logf("got %+v", groups)
 	known := map[int64]bool{}
 	for _, d := range queued {
 		known[d.ID] = true
 	}
-	bullets := 0
-	sawWebinar := false
-	for _, g := range groups {
-		for _, b := range g.Bullets {
-			bullets++
-			if !known[b.DealID] {
-				t.Errorf("bullet cites unknown id %d: %+v", b.DealID, b)
+	for run := range 3 {
+		t.Run(fmt.Sprint(run+1), func(t *testing.T) {
+			t.Parallel()
+			groups, err := g.Condense(ctx, queued, nil)
+			if err != nil {
+				t.Fatalf("Condense: %v", err)
 			}
-			if strings.Contains(strings.ToLower(b.Text), "rust") {
-				sawWebinar = true
+			t.Logf("got %+v", groups)
+			bullets := 0
+			sawWebinar := false
+			for _, g := range groups {
+				for _, b := range g.Bullets {
+					bullets++
+					if !known[b.DealID] {
+						t.Errorf("bullet cites unknown id %d: %+v", b.DealID, b)
+					}
+					if strings.Contains(strings.ToLower(b.Text), "rust") {
+						sawWebinar = true
+					}
+				}
 			}
-		}
-	}
-	if bullets < 2 || bullets > 5 {
-		t.Errorf("got %d bullets, want the 13 deals condensed to roughly 3-4", bullets)
-	}
-	if !sawWebinar {
-		t.Errorf("expected a bullet for the free Rust webinar")
+			if bullets < 2 || bullets > 5 {
+				t.Errorf("got %d bullets, want the 13 deals condensed to roughly 3-4", bullets)
+			}
+			if !sawWebinar {
+				t.Errorf("expected a bullet for the free Rust webinar")
+			}
+		})
 	}
 }
 
@@ -594,6 +697,10 @@ func TestCondenseLiveRepeats(t *testing.T) {
 		{ID: 478, Source: src, Title: "Countdown to 2027 Mega Sale", EndsAt: "2026-12-28", Description: "Top 20 eBooks, print books, and MEAPs are half off, while liveProjects and liveVideos are $10 each."},
 		{ID: 474, Source: src, Title: "Manning December New Releases & Subscriptions Sale", Price: "50% off (Subscriptions $199.99)", EndsAt: "2026-12-27"},
 		{ID: 469, Source: src, Title: "Manning Christmas Sale", Price: "50% off books, $10 liveProjects/liveVideos", EndsAt: "2026-12-25"},
+	}
+	announced := map[int64]bool{}
+	for _, d := range recent {
+		announced[d.ID] = true
 	}
 	for _, tc := range []struct {
 		name   string
@@ -630,7 +737,8 @@ func TestCondenseLiveRepeats(t *testing.T) {
 				var got []int64
 				for _, g := range groups {
 					for _, b := range g.Bullets {
-						if b.Repeats == 0 {
+						// Like the digest, count a repeat of an unknown id as new.
+						if !announced[b.Repeats] {
 							got = append(got, b.DealID)
 						}
 					}

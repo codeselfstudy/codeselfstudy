@@ -15,8 +15,8 @@ const (
 	// deals in December 2026.
 	maxRecentForCondense = 250
 
-	// condenseTimeout bounds the model call. Past it the digest posts in the
-	// uncondensed format rather than stall the posting path.
+	// condenseTimeout bounds the model calls together. Past it the digest posts
+	// in the uncondensed format rather than stall the posting path.
 	condenseTimeout = 20 * time.Second
 )
 
@@ -47,9 +47,9 @@ type Condenser interface {
 	Condense(ctx context.Context, queued, recent []store.Deal) ([]CondensedGroup, error)
 }
 
-// condenseDeals loads the deals announced within repostAfter and runs the
-// condenser over the queued deals with them as context, returning sanitized
-// groups. Vendors run one promotion again and again under new names, which the
+// condenseDeals loads the deals announced within repostAfter, or announced
+// before that and seen again since, and runs the condenser over the queued deals
+// with them as context, returning sanitized groups. Vendors run one promotion again and again under new names, which the
 // title-based dedupe key cannot match, so this comparison is what keeps it from
 // being posted every time.
 func condenseDeals(ctx context.Context, s *store.Store, c Condenser, queued []store.Deal, repostAfter time.Duration) ([]CondensedGroup, error) {
